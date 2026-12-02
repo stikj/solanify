@@ -36,6 +36,17 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<TrackItem> _displayedTracks = new();
     private readonly ObservableCollection<PlaylistItem> _playlists = new();
     private readonly ObservableCollection<SearchSuggestionItem> _searchSuggestions = new();
+    private readonly ObservableCollection<PlaylistItem> _searchPlaylists = new();
+    private List<TrackItem> _searchTracks = new();
+    private string _searchQuery = "";
+    private string _searchTab = "All";
+    private string _searchSourceLabel = "";
+    private int _searchTrackOffset;
+    private int _searchPlaylistOffset;
+    private bool _searchHasMoreTracks;
+    private bool _searchHasMorePlaylists;
+    private bool _isLoadingMoreSearch;
+    private PlaylistItem? _activeSearchPlaylist;
     private List<TrackItem> _forYouTracks = new();
     private List<TrackItem> _playQueue = new();
     private int _queueIndex = -1;
@@ -46,7 +57,6 @@ public partial class MainWindow : Window
     private double _statsAccumulatedSec;
 
     private bool _isSeeking;
-    private Slider? _activeSeekSlider;
     private DateTimeOffset _seekHoldUntilUtc = DateTimeOffset.MinValue;
     private string _lastElapsedText = "";
     private string _lastTotalText = "";
@@ -79,6 +89,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _playCts;
     private CancellationTokenSource? _loginCts;
     private CancellationTokenSource? _suggestCts;
+    private CancellationTokenSource? _searchCts;
     private Forms.NotifyIcon? _trayIcon;
 
     public MainWindow()
@@ -92,6 +103,8 @@ public partial class MainWindow : Window
         TrackListBox.ItemsSource = _displayedTracks;
         PlaylistListBox.ItemsSource = _playlists;
         SearchSuggestList.ItemsSource = _searchSuggestions;
+        SearchPlaylistsShelfItems.ItemsSource = _searchPlaylists;
+        SearchPlaylistsGridItems.ItemsSource = _searchPlaylists;
 
         _player.Volume = (float)_settings.Volume;
         _player.SpeedRatio = _settings.PlaybackSpeed;
@@ -101,7 +114,11 @@ public partial class MainWindow : Window
             if (!_isTrackLoading)
                 _ = PlayNextTrackAsync();
         });
-        _player.PlaybackFailed += (_, err) => Dispatcher.Invoke(() => SetStatus($"Playback error: {err}"));
+        _player.PlaybackFailed += (_, err) => Dispatcher.Invoke(() =>
+        {
+            if (!_isTrackLoading)
+                _ = HandlePlaybackFailedAsync(err);
+        });
 
         _suggestTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _suggestTimer.Tick += async (_, _) => await PopulateSearchSuggestionsAsync();
@@ -983,6 +1000,68 @@ public partial class MainWindow : Window
         }
         RefreshForYouBtn.Visibility = _activePlaylistId == "FORYOU" ? Visibility.Visible : Visibility.Collapsed;
         OpenDownloadsFolderHeaderBtn.Visibility = _activePlaylistId == "DOWNLOADS" ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSearchChromeVisibility();
+    }
+
+    private void UpdateSearchChromeVisibility()
+    {
+        bool isSearch = _activePlaylistId == "SEARCH";
+        bool isSearchPl = _activePlaylistId == "SEARCH_PL";
+
+        if (SearchBackBtn != null)
+            SearchBackBtn.Visibility = isSearchPl ? Visibility.Visible : Visibility.Collapsed;
+        if (SaveSearchPlaylistBtn != null)
+            SaveSearchPlaylistBtn.Visibility = isSearchPl && _activeSearchPlaylist != null ? Visibility.Visible : Visibility.Collapsed;
+
+        if (SearchControlsBar != null)
+            SearchControlsBar.Visibility = isSearch ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!isSearch)
+        {
+            if (SearchPlaylistsShelf != null) SearchPlaylistsShelf.Visibility = Visibility.Collapsed;
+            if (SearchPlaylistsGridScroll != null) SearchPlaylistsGridScroll.Visibility = Visibility.Collapsed;
+            if (TrackListBox != null) TrackListBox.Visibility = Visibility.Visible;
+            if (SearchLoadMoreBar != null) SearchLoadMoreBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (SearchTabAllBtn != null) SearchTabAllBtn.Content = "All";
+        if (SearchTabSongsBtn != null) SearchTabSongsBtn.Content = $"Songs ({_searchTracks.Count})";
+        if (SearchTabPlaylistsBtn != null) SearchTabPlaylistsBtn.Content = $"Playlists ({_searchPlaylists.Count})";
+        if (SearchSourceBadge != null)
+            SearchSourceBadge.Text = string.IsNullOrWhiteSpace(_searchSourceLabel) ? "SEARCH" : _searchSourceLabel.ToUpperInvariant();
+
+        var accent = (Brush)Application.Current.Resources["AccentBrush"];
+        var soft = (Brush)Application.Current.Resources["AccentSoftBrush"];
+        var normalBorder = (Brush)Application.Current.Resources["BorderSubtle"];
+        void StyleTab(Button? btn, bool active)
+        {
+            if (btn == null) return;
+            btn.Background = active ? soft : Brushes.Transparent;
+            btn.BorderBrush = active ? accent : normalBorder;
+            btn.Foreground = active ? Brushes.White : new SolidColorBrush(Color.FromRgb(180, 190, 206));
+        }
+        StyleTab(SearchTabAllBtn, _searchTab == "All");
+        StyleTab(SearchTabSongsBtn, _searchTab == "Songs");
+        StyleTab(SearchTabPlaylistsBtn, _searchTab == "Playlists");
+
+        bool showShelf = _searchTab == "All" && _searchPlaylists.Count > 0;
+        bool showGrid = _searchTab == "Playlists";
+
+        if (SearchPlaylistsShelf != null) SearchPlaylistsShelf.Visibility = showShelf ? Visibility.Visible : Visibility.Collapsed;
+        if (SearchPlaylistsGridScroll != null) SearchPlaylistsGridScroll.Visibility = showGrid ? Visibility.Visible : Visibility.Collapsed;
+        if (TrackListBox != null) TrackListBox.Visibility = showGrid ? Visibility.Collapsed : Visibility.Visible;
+
+        bool canLoadMore = _searchTab == "Playlists" ? _searchHasMorePlaylists : _searchHasMoreTracks;
+        if (SearchLoadMoreBar != null)
+            SearchLoadMoreBar.Visibility = canLoadMore ? Visibility.Visible : Visibility.Collapsed;
+        if (LoadMoreSearchBtn != null)
+        {
+            LoadMoreSearchBtn.IsEnabled = !_isLoadingMoreSearch;
+            LoadMoreSearchBtn.Content = _isLoadingMoreSearch
+                ? "Loading more..."
+                : (_searchTab == "Playlists" ? "Load More Playlists" : "Load More Songs");
+        }
     }
 
     // ==================== OPTIMIZED STREAM-FIRST PLAYBACK ENGINE ====================
@@ -1000,10 +1079,12 @@ public partial class MainWindow : Window
         StopSingleVideo();
         _isTrackLoading = true;
         _isSeeking = false;
-        _activeSeekSlider = null;
         _seekHoldUntilUtc = DateTimeOffset.MinValue;
         _lastElapsedText = "";
         _lastTotalText = "";
+        var estDur = track.DurationMs > 0 ? TimeSpan.FromMilliseconds(track.DurationMs) : TimeSpan.Zero;
+        if (SeekSlider != null) { SeekSlider.Value = 0; SeekSlider.TotalDuration = estDur; SeekSlider.SetTrackSeed(track.Id); SeekSlider.UpdateLiveAudio(0f, false); }
+        if (SingleSeekSlider != null) { SingleSeekSlider.Value = 0; SingleSeekSlider.TotalDuration = estDur; SingleSeekSlider.SetTrackSeed(track.Id); SingleSeekSlider.UpdateLiveAudio(0f, false); }
         SetLoadingOverlay(true, track.Title);
 
         if (newQueue != null && newQueue.Count > 0)
@@ -1050,7 +1131,8 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(resolved.VideoId))
             track.YouTubeVideoId = resolved.VideoId;
 
-        bool ok = await Task.Run(() => _player.OpenAndPlay(resolved.StreamUri, null, ct), ct);
+        var fallbackDur = track.DurationMs > 0 ? TimeSpan.FromMilliseconds(track.DurationMs) : (TimeSpan?)null;
+        bool ok = await Task.Run(() => _player.OpenAndPlay(resolved.StreamUri, null, ct, fallbackDur), ct);
         if (ct.IsCancellationRequested) return;
 
         if (!ok && !resolved.IsLocalFile)
@@ -1061,7 +1143,7 @@ public partial class MainWindow : Window
             if (localResolved != null)
             {
                 resolved = localResolved;
-                ok = await Task.Run(() => _player.OpenAndPlay(resolved.StreamUri, null, ct), ct);
+                ok = await Task.Run(() => _player.OpenAndPlay(resolved.StreamUri, null, ct, fallbackDur), ct);
             }
         }
 
@@ -1089,6 +1171,9 @@ public partial class MainWindow : Window
 
         _statsAccumulatedSec = 0;
         _statsActiveStartUtc = DateTimeOffset.UtcNow;
+        var actualDur = _player.Duration;
+        if (SeekSlider != null) { SeekSlider.TotalDuration = actualDur; SeekSlider.Value = 0; }
+        if (SingleSeekSlider != null) { SingleSeekSlider.TotalDuration = actualDur; SingleSeekSlider.Value = 0; }
         _uiTimer.Start();
         UpdatePlayPauseGlyph(true);
         UpdateVinylAnimation();
@@ -1368,6 +1453,8 @@ public partial class MainWindow : Window
             }
             _player.Pause();
             _uiTimer.Stop();
+            SeekSlider?.UpdateLiveAudio(0f, false);
+            SingleSeekSlider?.UpdateLiveAudio(0f, false);
             SyncVideoPlaybackState(false);
             UpdatePlayPauseGlyph(false);
             UpdateVinylAnimation();
@@ -1394,69 +1481,86 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SeekSlider_PreviewMouseDown(object sender, MouseButtonEventArgs e) => BeginSliderScrub(SeekSlider, e);
-    private void SingleSeekSlider_PreviewMouseDown(object sender, MouseButtonEventArgs e) => BeginSliderScrub(SingleSeekSlider, e);
+    private async Task HandlePlaybackFailedAsync(string err)
+    {
+        AppLogger.Log("PlaybackFailed.Recovery", new Exception(err));
+        var track = _currentTrack;
+        if (track != null)
+        {
+            var dur = _player.Duration;
+            var pos = _player.Position;
+            // If we were already near the end, skip cleanly to the next track
+            if (dur.TotalSeconds > 5 && (pos.TotalSeconds >= dur.TotalSeconds - 10 || pos.TotalSeconds / dur.TotalSeconds >= 0.88))
+            {
+                await PlayNextTrackAsync();
+                return;
+            }
 
-    private void BeginSliderScrub(Slider slider, MouseButtonEventArgs e)
+            // Try seamless local-cache recovery at current position once
+            try
+            {
+                SetStatus("Stream hiccup — recovering from cache...");
+                var local = await _resolver.ResolveAudioAsync(track, CancellationToken.None, forceLocalFile: true, downloadFolder: _settings.DownloadDirectory);
+                if (local != null && _currentTrack?.Id == track.Id)
+                {
+                    var fallbackDur = track.DurationMs > 0 ? TimeSpan.FromMilliseconds(track.DurationMs) : (TimeSpan?)null;
+                    bool ok = await Task.Run(() => _player.OpenAndPlay(local.StreamUri, pos > TimeSpan.FromSeconds(1) ? pos : null, CancellationToken.None, fallbackDur));
+                    if (ok && _currentTrack?.Id == track.Id)
+                    {
+                        AudioEngineBadge.Text = "CACHED";
+                        _uiTimer.Start();
+                        UpdatePlayPauseGlyph(true);
+                        SetStatus($"Playing • {track.Title}");
+                        return;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // If recovery failed, auto-skip cleanly so playlists never stall
+        SetStatus("Stream error — skipping to next...");
+        await Task.Delay(500);
+        await PlayNextTrackAsync();
+    }
+
+    private void WaveformSeek_ScrubPreview(object? sender, double pct)
     {
         _isSeeking = true;
-        _activeSeekSlider = slider;
-        double pct = ComputeSliderPercentFromMouse(slider, e);
-        slider.Value = pct;
+        if (SeekSlider != null && !ReferenceEquals(sender, SeekSlider)) SeekSlider.Value = pct;
+        if (SingleSeekSlider != null && !ReferenceEquals(sender, SingleSeekSlider)) SingleSeekSlider.Value = pct;
         UpdateSeekPreviewUi(pct);
-        slider.CaptureMouse();
-        e.Handled = true;
     }
 
-    private void SeekSlider_PreviewMouseMove(object sender, MouseEventArgs e)
+    private async void WaveformSeek_SeekCommitted(object? sender, double pct)
     {
-        if (!_isSeeking || sender is not Slider slider || !ReferenceEquals(_activeSeekSlider, slider))
-            return;
-        if (e.LeftButton != MouseButtonState.Pressed)
-            return;
+        _isSeeking = false;
+        var dur = _player.Duration;
+        if (dur.TotalSeconds <= 0.5 && _currentTrack != null && _currentTrack.DurationMs > 500)
+            dur = TimeSpan.FromMilliseconds(_currentTrack.DurationMs);
+        if (dur.TotalSeconds <= 0.5) return;
 
-        double pct = ComputeSliderPercentFromMouse(slider, e);
-        slider.Value = pct;
+        pct = Math.Clamp(pct, 0.0, 100.0);
+        var target = TimeSpan.FromSeconds(dur.TotalSeconds * (pct / 100.0));
+        _seekHoldUntilUtc = DateTimeOffset.UtcNow.AddSeconds(3);
+        _lastElapsedText = "";
+        _lastTotalText = "";
+
+        if (SeekSlider != null) SeekSlider.Value = pct;
+        if (SingleSeekSlider != null) SingleSeekSlider.Value = pct;
         UpdateSeekPreviewUi(pct);
-        e.Handled = true;
-    }
+        SyncVideoPosition(target);
 
-    private void SeekSlider_PreviewMouseUp(object sender, MouseButtonEventArgs e) => EndSliderScrub(SeekSlider, e);
-    private void SingleSeekSlider_PreviewMouseUp(object sender, MouseButtonEventArgs e) => EndSliderScrub(SingleSeekSlider, e);
-
-    private void EndSliderScrub(Slider slider, MouseButtonEventArgs e)
-    {
-        if (!_isSeeking || !ReferenceEquals(_activeSeekSlider, slider)) return;
-        double pct = ComputeSliderPercentFromMouse(slider, e);
-        slider.Value = pct;
-        if (slider.IsMouseCaptured)
-            slider.ReleaseMouseCapture();
-        _ = CommitSeekAsync(slider);
-        e.Handled = true;
-    }
-
-    private void SeekSlider_LostMouseCapture(object sender, MouseEventArgs e)
-    {
-        if (_isSeeking && sender is Slider slider && ReferenceEquals(_activeSeekSlider, slider))
-            _ = CommitSeekAsync(slider);
-    }
-
-    private static double ComputeSliderPercentFromMouse(Slider slider, MouseEventArgs e)
-    {
-        if (slider.Template?.FindName("PART_Track", slider) is System.Windows.Controls.Primitives.Track track)
-        {
-            double val = track.ValueFromPoint(e.GetPosition(track));
-            if (!double.IsNaN(val) && !double.IsInfinity(val))
-                return Math.Clamp(val, 0.0, 100.0);
-        }
-        if (slider.ActualWidth > 1)
-            return Math.Clamp((e.GetPosition(slider).X / slider.ActualWidth) * 100.0, 0.0, 100.0);
-        return Math.Clamp(slider.Value, 0.0, 100.0);
+        await _player.SeekAsync(target);
+        _seekHoldUntilUtc = DateTimeOffset.UtcNow.AddMilliseconds(180);
+        _ = UpdateDiscordPresenceAsync();
     }
 
     private void UpdateSeekPreviewUi(double pct)
     {
         var dur = _player.Duration;
+        if (dur.TotalSeconds <= 0.5 && _currentTrack != null && _currentTrack.DurationMs > 500)
+            dur = TimeSpan.FromMilliseconds(_currentTrack.DurationMs);
         if (dur.TotalSeconds <= 0.5) return;
         var previewPos = TimeSpan.FromSeconds(dur.TotalSeconds * (Math.Clamp(pct, 0.0, 100.0) / 100.0));
         string el = FormatTime(previewPos);
@@ -1472,38 +1576,14 @@ public partial class MainWindow : Window
     private void SyncSliderUiFromPlayer()
     {
         var dur = _player.Duration;
+        if (dur.TotalSeconds <= 0.5 && _currentTrack != null && _currentTrack.DurationMs > 500)
+            dur = TimeSpan.FromMilliseconds(_currentTrack.DurationMs);
         if (dur.TotalSeconds <= 0.5) return;
         var pos = _player.Position;
         double pct = Math.Clamp((pos.TotalSeconds / dur.TotalSeconds) * 100.0, 0.0, 100.0);
-        if (SeekSlider != null) SeekSlider.Value = pct;
-        if (SingleSeekSlider != null) SingleSeekSlider.Value = pct;
+        if (SeekSlider != null) { SeekSlider.TotalDuration = dur; SeekSlider.Value = pct; }
+        if (SingleSeekSlider != null) { SingleSeekSlider.TotalDuration = dur; SingleSeekSlider.Value = pct; }
         UpdateSeekPreviewUi(pct);
-    }
-
-    private async Task CommitSeekAsync(Slider slider)
-    {
-        if (!_isSeeking) return;
-        _isSeeking = false;
-        _activeSeekSlider = null;
-
-        var dur = _player.Duration;
-        if (dur.TotalSeconds > 0.5)
-        {
-            double pct = Math.Clamp(slider.Value, 0.0, 100.0);
-            var target = TimeSpan.FromSeconds(dur.TotalSeconds * (pct / 100.0));
-            _seekHoldUntilUtc = DateTimeOffset.UtcNow.AddSeconds(3);
-            _lastElapsedText = "";
-            _lastTotalText = "";
-
-            if (SeekSlider != null && !ReferenceEquals(slider, SeekSlider)) SeekSlider.Value = pct;
-            if (SingleSeekSlider != null && !ReferenceEquals(slider, SingleSeekSlider)) SingleSeekSlider.Value = pct;
-            UpdateSeekPreviewUi(pct);
-            SyncVideoPosition(target);
-
-            await _player.SeekAsync(target);
-            _seekHoldUntilUtc = DateTimeOffset.UtcNow.AddMilliseconds(180);
-            _ = UpdateDiscordPresenceAsync();
-        }
     }
 
     private void TotalTimeText_Click(object sender, MouseButtonEventArgs e)
@@ -1520,6 +1600,11 @@ public partial class MainWindow : Window
 
         var pos = _player.Position;
         var dur = _player.Duration;
+        if (dur.TotalSeconds <= 0.5 && _currentTrack != null && _currentTrack.DurationMs > 500)
+            dur = TimeSpan.FromMilliseconds(_currentTrack.DurationMs);
+
+        float lvl = _player.LiveLevel;
+
         if (dur.TotalSeconds > 0.5)
         {
             double pct = Math.Clamp((pos.TotalSeconds / dur.TotalSeconds) * 100.0, 0, 100);
@@ -1530,18 +1615,22 @@ public partial class MainWindow : Window
 
             if (_viewMode == "Single")
             {
+                SingleSeekSlider.TotalDuration = dur;
                 SingleSeekSlider.Value = pct;
+                SingleSeekSlider.UpdateLiveAudio(lvl, true);
                 if (el != _lastElapsedText) { SingleElapsedText.Text = el; _lastElapsedText = el; }
                 if (tot != _lastTotalText) { SingleTotalTimeText.Text = tot; _lastTotalText = tot; }
             }
             else
             {
+                SeekSlider.TotalDuration = dur;
                 SeekSlider.Value = pct;
+                SeekSlider.UpdateLiveAudio(lvl, true);
                 if (el != _lastElapsedText) { ElapsedTimeText.Text = el; _lastElapsedText = el; }
                 if (tot != _lastTotalText) { TotalTimeText.Text = tot; _lastTotalText = tot; }
             }
 
-            if (!_prefetchedNext && (dur - pos).TotalSeconds <= 18 && _playQueue.Count > 1 && !_settings.ShuffleEnabled)
+            if (!_prefetchedNext && (dur - pos).TotalSeconds <= 22 && _playQueue.Count > 1 && !_settings.ShuffleEnabled)
             {
                 _prefetchedNext = true;
                 PrefetchUpcomingTracks(2);
@@ -2307,27 +2396,289 @@ public partial class MainWindow : Window
         string q = SearchBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(q)) return;
 
-        _activePlaylistId = "SEARCH";
-        PlaylistListBox.SelectedItem = null;
-        SwitchPanel(TracksPanel, "search");
-
         if (SpotifyApiClient.LooksLikeSpotifyUrl(q))
         {
+            _activePlaylistId = "SEARCH";
+            PlaylistListBox.SelectedItem = null;
+            SwitchPanel(TracksPanel, "search");
             await ImportPublicUrlAsync(q, intoLiked: false);
             return;
         }
 
+        _searchCts?.Cancel();
+        _searchCts = new CancellationTokenSource();
+        var ct = _searchCts.Token;
+
+        _searchQuery = q;
+        _searchTab = "All";
+        _activeSearchPlaylist = null;
+        _searchTracks = new List<TrackItem>();
+        _searchPlaylists.Clear();
+        _searchTrackOffset = 0;
+        _searchPlaylistOffset = 0;
+        _searchHasMoreTracks = false;
+        _searchHasMorePlaylists = false;
+        _searchSourceLabel = "";
+        _isLoadingMoreSearch = false;
+
+        _activePlaylistId = "SEARCH";
+        PlaylistListBox.SelectedItem = null;
+        SwitchPanel(TracksPanel, "search");
+        ShowTracksInUi($"Search: {q}", "Searching songs & playlists...", new List<TrackItem>());
         SetStatus($"Searching '{q}'...");
-        List<TrackItem> results = _auth.HasSavedSession
-            ? await _spotify.SearchTracksAsync(q, 20)
-            : new List<TrackItem>();
 
-        if (results.Count == 0)
-            results = await _resolver.SearchTracksFallbackAsync(q, 20);
+        try
+        {
+            var page = await _spotify.SearchCombinedAsync(q, trackLimit: 100, trackOffset: 0, playlistLimit: 30, playlistOffset: 0, ct: ct);
+            if (ct.IsCancellationRequested) return;
 
-        MarkTrackFlags(results);
-        ShowTracksInUi($"Search: {q}", $"{results.Count} results", results);
-        SetStatus($"Found {results.Count} tracks");
+            var tracks = page.Tracks;
+            var playlists = page.Playlists;
+            string source = page.SourceLabel;
+            bool moreTracks = page.HasMoreTracks;
+            bool morePlaylists = page.HasMorePlaylists;
+
+            if (tracks.Count == 0)
+            {
+                tracks = await _resolver.SearchTracksFallbackAsync(q, 80, 0, ct);
+                if (ct.IsCancellationRequested) return;
+                moreTracks = tracks.Count >= 50;
+                if (string.IsNullOrWhiteSpace(source) && tracks.Count > 0) source = "YouTube";
+            }
+
+            MarkTrackFlags(tracks);
+            _searchTracks = tracks;
+            _searchPlaylists.Clear();
+            foreach (var pl in playlists) _searchPlaylists.Add(pl);
+
+            _searchTrackOffset = tracks.Count;
+            _searchPlaylistOffset = playlists.Count;
+            _searchHasMoreTracks = moreTracks;
+            _searchHasMorePlaylists = morePlaylists;
+            _searchSourceLabel = source;
+
+            RenderSearchView();
+            SetStatus($"Found {tracks.Count} songs & {playlists.Count} playlists");
+            if (tracks.Count > 0) _resolver.WarmTrackStreamUrlInBackground(tracks[0]);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Log("Search.Execute", ex);
+            if (!ct.IsCancellationRequested)
+                SetStatus("Search failed — check connection");
+        }
+    }
+
+    private void RenderSearchView()
+    {
+        _activePlaylistId = "SEARCH";
+        _activeSearchPlaylist = null;
+        string sub = $"{_searchTracks.Count} songs • {_searchPlaylists.Count} playlists" +
+                     (string.IsNullOrWhiteSpace(_searchSourceLabel) ? "" : $" • {_searchSourceLabel}");
+        ShowTracksInUi($"Search: {_searchQuery}", sub, _searchTracks);
+    }
+
+    private void SearchTab_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not string tab) return;
+        _searchTab = tab;
+        UpdateSearchChromeVisibility();
+    }
+
+    private void TrackListBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_activePlaylistId != "SEARCH" || _searchTab == "Playlists" || _isLoadingMoreSearch || !_searchHasMoreTracks)
+            return;
+        if (e.ExtentHeight > 0 && e.ViewportHeight > 0 && (e.VerticalOffset + e.ViewportHeight) >= (e.ExtentHeight - 120))
+            _ = LoadMoreSearchResultsAsync(loadPlaylists: false);
+    }
+
+    private void SearchPlaylistsGridScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_activePlaylistId != "SEARCH" || _searchTab != "Playlists" || _isLoadingMoreSearch || !_searchHasMorePlaylists)
+            return;
+        if (e.ExtentHeight > 0 && e.ViewportHeight > 0 && (e.VerticalOffset + e.ViewportHeight) >= (e.ExtentHeight - 160))
+            _ = LoadMoreSearchResultsAsync(loadPlaylists: true);
+    }
+
+    private async void LoadMoreSearchBtn_Click(object sender, RoutedEventArgs e) =>
+        await LoadMoreSearchResultsAsync(loadPlaylists: _searchTab == "Playlists");
+
+    private async Task LoadMoreSearchResultsAsync(bool loadPlaylists)
+    {
+        if (_isLoadingMoreSearch || string.IsNullOrWhiteSpace(_searchQuery)) return;
+        _isLoadingMoreSearch = true;
+        UpdateSearchChromeVisibility();
+
+        var ct = _searchCts?.Token ?? CancellationToken.None;
+
+        try
+        {
+            SetStatus(loadPlaylists ? $"Loading more playlists for '{_searchQuery}'..." : $"Loading more songs for '{_searchQuery}'...");
+            var page = await _spotify.SearchCombinedAsync(
+                _searchQuery,
+                trackLimit: 60,
+                trackOffset: _searchTrackOffset,
+                playlistLimit: 25,
+                playlistOffset: _searchPlaylistOffset,
+                fetchTracks: !loadPlaylists,
+                fetchPlaylists: loadPlaylists,
+                ct: ct);
+            if (ct.IsCancellationRequested) return;
+
+            if (loadPlaylists)
+            {
+                var existing = new HashSet<string>(_searchPlaylists.Select(p => p.Id), StringComparer.OrdinalIgnoreCase);
+                int added = 0;
+                foreach (var pl in page.Playlists)
+                {
+                    if (existing.Add(pl.Id))
+                    {
+                        _searchPlaylists.Add(pl);
+                        added++;
+                    }
+                }
+                _searchPlaylistOffset += Math.Max(25, page.Playlists.Count);
+                _searchHasMorePlaylists = page.HasMorePlaylists && added > 0;
+                SetStatus(added > 0 ? $"Loaded {added} more playlists ({_searchPlaylists.Count} total)" : "No more playlists");
+            }
+            else
+            {
+                var incoming = page.Tracks;
+                bool more = page.HasMoreTracks;
+                if (incoming.Count == 0 && _searchSourceLabel == "YouTube")
+                {
+                    incoming = await _resolver.SearchTracksFallbackAsync(_searchQuery, 60, _searchTrackOffset, ct);
+                    more = incoming.Count >= 30;
+                }
+                if (ct.IsCancellationRequested) return;
+
+                MarkTrackFlags(incoming);
+                var existing = new HashSet<string>(_searchTracks.Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
+                int added = 0;
+                foreach (var tr in incoming)
+                {
+                    if (existing.Add(tr.Id))
+                    {
+                        tr.IsPlaying = _currentTrack != null && tr.Id == _currentTrack.Id;
+                        _searchTracks.Add(tr);
+                        _displayedTracks.Add(tr);
+                        added++;
+                    }
+                }
+                _searchTrackOffset += Math.Max(60, incoming.Count);
+                _searchHasMoreTracks = more && added > 0;
+                ViewHeaderSubtitle.Text = $"{_searchTracks.Count} songs • {_searchPlaylists.Count} playlists" +
+                                          (string.IsNullOrWhiteSpace(_searchSourceLabel) ? "" : $" • {_searchSourceLabel}");
+                SetStatus(added > 0 ? $"Loaded {added} more songs ({_searchTracks.Count} total)" : "No more songs");
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Log("Search.LoadMore", ex);
+            SetStatus("Could not load more results");
+        }
+        finally
+        {
+            _isLoadingMoreSearch = false;
+            UpdateSearchChromeVisibility();
+        }
+    }
+
+    private async void SearchPlaylistCard_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject dep)
+        {
+            // Ignore clicks on the '+' quick-save button inside the card
+            var cur = dep;
+            while (cur != null && cur != sender as DependencyObject)
+            {
+                if (cur is Button) return;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+        }
+
+        if (sender is not FrameworkElement fe || fe.Tag is not PlaylistItem pl) return;
+
+        _activePlaylistId = "SEARCH_PL";
+        _activeSearchPlaylist = pl;
+        ShowTracksInUi(pl.Name, $"Loading tracks from {pl.Owner}...", new List<TrackItem>());
+        SetStatus($"Opening playlist '{pl.Name}'...");
+
+        try
+        {
+            var tracks = await _spotify.GetSearchPlaylistTracksAsync(pl, 200);
+            if (_activePlaylistId != "SEARCH_PL" || _activeSearchPlaylist?.Id != pl.Id) return;
+
+            MarkTrackFlags(tracks);
+            pl.TrackCount = tracks.Count > 0 ? tracks.Count : pl.TrackCount;
+            ShowTracksInUi(pl.Name, $"{tracks.Count} songs • {pl.Owner} ({pl.SourceBadge})", tracks);
+            SetStatus($"Loaded '{pl.Name}' ({tracks.Count} songs)");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log("Search.OpenPlaylist", ex);
+            if (_activePlaylistId == "SEARCH_PL")
+                ShowTracksInUi(pl.Name, "Could not load playlist tracks", new List<TrackItem>());
+            SetStatus("Failed to load playlist");
+        }
+    }
+
+    private void SearchBackBtn_Click(object sender, RoutedEventArgs e)
+    {
+        RenderSearchView();
+    }
+
+    private async void SaveSearchPlaylistBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeSearchPlaylist == null) return;
+        var tracks = _displayedTracks.Count > 0
+            ? _displayedTracks.ToList()
+            : await _spotify.GetSearchPlaylistTracksAsync(_activeSearchPlaylist, 200);
+        SaveSearchPlaylistToSidebar(_activeSearchPlaylist, tracks);
+    }
+
+    private async void SaveSearchPlaylistQuick_Click(object sender, RoutedEventArgs e)
+    {
+        e.Handled = true;
+        if (sender is not Button btn || btn.Tag is not PlaylistItem pl) return;
+        SetStatus($"Saving '{pl.Name}'...");
+        var tracks = await _spotify.GetSearchPlaylistTracksAsync(pl, 200);
+        SaveSearchPlaylistToSidebar(pl, tracks);
+    }
+
+    private void SaveSearchPlaylistToSidebar(PlaylistItem pl, List<TrackItem> tracks)
+    {
+        if (tracks.Count == 0)
+        {
+            SetStatus($"No tracks found in '{pl.Name}'");
+            return;
+        }
+
+        string savedId = pl.Id.StartsWith("dz_pl:", StringComparison.OrdinalIgnoreCase)
+            ? pl.Id
+            : (pl.Id.StartsWith("pub_pl:", StringComparison.OrdinalIgnoreCase) ? pl.Id : $"pub_pl:{pl.Id}");
+
+        var localPl = new PlaylistItem
+        {
+            Id = savedId,
+            Name = pl.Name,
+            Owner = pl.Owner,
+            ThumbnailUrl = !string.IsNullOrWhiteSpace(pl.ThumbnailUrl) ? pl.ThumbnailUrl : (tracks.FirstOrDefault()?.ThumbnailUrl ?? ""),
+            TrackCount = tracks.Count,
+            IsLocalOnly = true,
+            Source = pl.Source,
+            ExternalUrl = pl.ExternalUrl
+        };
+
+        _db.UpsertLocalPlaylist(localPl);
+        _db.SavePlaylistTracks(localPl.Id, tracks);
+        var existing = _playlists.FirstOrDefault(p => p.Id == savedId);
+        if (existing != null) _playlists.Remove(existing);
+        _playlists.Insert(0, localPl);
+        SetStatus($"Saved '{pl.Name}' ({tracks.Count} songs) to Playlists");
     }
 
     private void TrackListBox_MouseDoubleClick(object sender, MouseButtonEventArgs e)

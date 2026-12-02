@@ -163,19 +163,32 @@ public sealed class AudioResolverService
         return list;
     }
 
-    public async Task<List<TrackItem>> SearchTracksFallbackAsync(string query, int limit = 20, CancellationToken ct = default)
+    public Task<List<TrackItem>> SearchTracksFallbackAsync(string query, int limit, CancellationToken ct) =>
+        SearchTracksFallbackAsync(query, limit, 0, ct);
+
+    public async Task<List<TrackItem>> SearchTracksFallbackAsync(string query, int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         var results = new List<TrackItem>();
+        int targetCount = Math.Clamp(limit, 1, 80);
+        int skipCount = Math.Max(0, offset);
+        int matched = 0;
         try
         {
             int scanned = 0;
+            int maxScan = (targetCount + skipCount) * 3;
             await foreach (var video in _yt.Search.GetVideosAsync(query, ct))
             {
                 scanned++;
                 double durSec = video.Duration?.TotalSeconds ?? 0;
                 if (!LooksLikeMusicVideo(video.Title, durSec))
                 {
-                    if (scanned >= limit * 3) break;
+                    if (scanned >= maxScan) break;
+                    continue;
+                }
+                matched++;
+                if (matched <= skipCount)
+                {
+                    if (scanned >= maxScan) break;
                     continue;
                 }
                 string thumb = video.Thumbnails.OrderByDescending(t => t.Resolution.Area).FirstOrDefault()?.Url
@@ -191,7 +204,7 @@ public sealed class AudioResolverService
                     DurationMs = (int)(durSec * 1000),
                     YouTubeVideoId = video.Id.Value
                 });
-                if (results.Count >= limit || scanned >= limit * 3) break;
+                if (results.Count >= targetCount || scanned >= maxScan) break;
             }
         }
         catch (Exception ex)
@@ -199,7 +212,7 @@ public sealed class AudioResolverService
             AppLogger.Log("AudioResolver.YtExplodeSearch", ex);
         }
 
-        if (results.Count > 0) return results;
+        if (results.Count > 0 || skipCount > 0) return results;
 
         try
         {
@@ -295,6 +308,20 @@ public sealed class AudioResolverService
         _inFlightResolve[key] = task;
         try { return await task; }
         finally { _inFlightResolve.TryRemove(key, out _); }
+    }
+
+    public void WarmTrackStreamUrlInBackground(TrackItem track)
+    {
+        if (track == null || string.IsNullOrWhiteSpace(track.Id)) return;
+        if (_urlMemo.TryGetValue(track.Id, out var m) && m.ExpiresUtc > DateTimeOffset.UtcNow) return;
+        string localPath = GetSafeCachePath(track.Id);
+        if (File.Exists(localPath) && new FileInfo(localPath).Length > 30 * 1024) return;
+
+        _ = Task.Run(async () =>
+        {
+            try { await ResolveAudioAsync(track, CancellationToken.None, forceLocalFile: false); }
+            catch { }
+        });
     }
 
     public void PrefetchInBackground(TrackItem track, string? downloadFolder = null)
@@ -419,7 +446,7 @@ public sealed class AudioResolverService
             if (!string.IsNullOrWhiteSpace(videoId))
             {
                 var candidate = await TryResolveViaYoutubeExplodeAsync(videoId, ct);
-                if (candidate != null && await ProbeStreamFastAsync(candidate, ct))
+                if (candidate != null)
                 {
                     verifiedUri = candidate;
                     engine = "Stream";
@@ -433,7 +460,7 @@ public sealed class AudioResolverService
                     : $"ytsearch1:{track.Artist} - {track.Title} official audio";
 
                 var candidate = await TryResolveViaYtDlpAsync(ytDlpTarget, ct);
-                if (candidate != null && await ProbeStreamFastAsync(candidate, ct))
+                if (candidate != null)
                 {
                     verifiedUri = candidate;
                     engine = "yt-dlp";
@@ -580,19 +607,30 @@ public sealed class AudioResolverService
         try
         {
             string query = $"{track.Artist} - {track.Title} official audio";
+            double targetSec = track.DurationMs / 1000.0;
+            bool wantRemix = track.Title.Contains("remix", StringComparison.OrdinalIgnoreCase);
+            bool wantLive = track.Title.Contains("live", StringComparison.OrdinalIgnoreCase);
+
             var candidates = new List<(string Id, string Title, double DurSec)>();
             await foreach (var v in _yt.Search.GetVideosAsync(query, ct))
             {
-                candidates.Add((v.Id.Value, v.Title, v.Duration?.TotalSeconds ?? 0));
-                if (candidates.Count >= 5) break;
+                double dur = v.Duration?.TotalSeconds ?? 0;
+                candidates.Add((v.Id.Value, v.Title, dur));
+
+                // Fast-path: if the very first hit is a clean duration match, return immediately!
+                if (candidates.Count == 1 && targetSec > 5 && Math.Abs(dur - targetSec) <= 4.0 &&
+                    (wantRemix || !v.Title.Contains("remix", StringComparison.OrdinalIgnoreCase)) &&
+                    (wantLive || !v.Title.Contains("live", StringComparison.OrdinalIgnoreCase)) &&
+                    !v.Title.Contains("slowed", StringComparison.OrdinalIgnoreCase))
+                {
+                    return v.Id.Value;
+                }
+
+                if (candidates.Count >= 4) break;
             }
             if (candidates.Count == 0) return null;
 
-            double targetSec = track.DurationMs / 1000.0;
             if (targetSec <= 5) return candidates[0].Id;
-
-            bool wantRemix = track.Title.Contains("remix", StringComparison.OrdinalIgnoreCase);
-            bool wantLive = track.Title.Contains("live", StringComparison.OrdinalIgnoreCase);
 
             string bestId = candidates[0].Id;
             double bestScore = double.MaxValue;

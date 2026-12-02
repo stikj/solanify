@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 
@@ -64,8 +65,29 @@ public sealed class PlaylistItem
     public int TrackCount { get; set; }
     public string SnapshotId { get; set; } = "";
     public bool IsLocalOnly { get; set; }
+    public string Source { get; set; } = "spotify";
+    public string ExternalUrl { get; set; } = "";
 
     public string SubText => TrackCount > 0 ? $"{TrackCount} songs" : (string.IsNullOrWhiteSpace(Owner) ? "Playlist" : Owner);
+    public string MetaText => !string.IsNullOrWhiteSpace(Owner) && TrackCount > 0
+        ? $"{Owner} • {TrackCount} songs"
+        : SubText;
+    public string SourceBadge => Source switch
+    {
+        "spotify" => "SPOTIFY",
+        "deezer" => "CATALOG",
+        "youtube" => "YOUTUBE",
+        _ => "PLAYLIST"
+    };
+}
+
+public sealed class SearchPageResult
+{
+    public List<TrackItem> Tracks { get; init; } = new();
+    public List<PlaylistItem> Playlists { get; init; } = new();
+    public bool HasMoreTracks { get; init; }
+    public bool HasMorePlaylists { get; init; }
+    public string SourceLabel { get; init; } = "";
 }
 
 public sealed class UserProfile

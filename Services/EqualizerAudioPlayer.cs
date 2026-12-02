@@ -65,6 +65,8 @@ public sealed class EqualizerAudioPlayer : IDisposable
 
     public bool IsPlaying => _isPlaying;
 
+    public float LiveLevel => _isPlaying ? (_dspProvider?.LiveLevel ?? 0f) : 0f;
+
     public TimeSpan Duration
     {
         get
@@ -164,7 +166,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
         _ => new float[] { 0f, 0f, 0f, 0f, 0f }
     };
 
-    public bool OpenAndPlay(Uri source, TimeSpan? startPosition = null, CancellationToken ct = default)
+    public bool OpenAndPlay(Uri source, TimeSpan? startPosition = null, CancellationToken ct = default, TimeSpan? fallbackDuration = null)
     {
         long mySession = Interlocked.Increment(ref _playSessionId);
         StopAndDisposeStreamsInternal(bumpSession: false);
@@ -206,8 +208,10 @@ public sealed class EqualizerAudioPlayer : IDisposable
             dsp.UpdateFilters(_gainsDb);
             TimeSpan totalDur = TimeSpan.Zero;
             try { totalDur = reader.TotalTime; } catch { }
+            if (totalDur <= TimeSpan.FromSeconds(0.5) && fallbackDuration.HasValue && fallbackDuration.Value > TimeSpan.FromSeconds(0.5))
+                totalDur = fallbackDuration.Value;
 
-            output = new WaveOutEvent { DesiredLatency = 100 };
+            output = new WaveOutEvent { DesiredLatency = 75 };
             output.Init(dsp);
             output.PlaybackStopped += OnOutputStopped;
 
@@ -376,8 +380,24 @@ public sealed class EqualizerAudioPlayer : IDisposable
             if (sender == _output)
             {
                 _isPlaying = false;
-                if (e.Exception != null) errMsg = e.Exception.Message;
-                else if (!_manualStop) raiseEnd = true;
+                if (!_manualStop)
+                {
+                    if (e.Exception != null)
+                    {
+                        // HTTP audio streams often drop/EOF slightly early at the end of a song.
+                        // If we reached near the end, treat as a clean track completion so playlists auto-skip!
+                        var dur = _cachedDuration;
+                        var pos = _dspProvider?.CurrentPosition ?? TimeSpan.Zero;
+                        bool nearEnd = dur > TimeSpan.FromSeconds(5) &&
+                            (pos >= dur - TimeSpan.FromSeconds(8) || (pos.TotalSeconds / dur.TotalSeconds) >= 0.90);
+                        if (nearEnd) raiseEnd = true;
+                        else errMsg = e.Exception.Message;
+                    }
+                    else
+                    {
+                        raiseEnd = true;
+                    }
+                }
             }
         }
         if (errMsg != null) PlaybackFailed?.Invoke(this, errMsg);
@@ -445,11 +465,13 @@ public sealed class EqualizerAudioPlayer : IDisposable
         private readonly int _fadeSamplesTotal;
         private int _fadeSamplesDone;
         private long _positionTicks;
+        private volatile float _liveLevel;
 
         public float Volume { get; set; } = 0.80f;
         public double Speed { get; set; } = 1.0;
         public WaveFormat WaveFormat => _source.WaveFormat;
         public TimeSpan CurrentPosition => TimeSpan.FromTicks(Interlocked.Read(ref _positionTicks));
+        public float LiveLevel => _liveLevel;
 
         public void SetPositionSeconds(double seconds)
         {
@@ -640,6 +662,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
             }
 
             float vol = Volume;
+            double sumSq = 0;
             lock (_filterLock)
             {
                 for (int i = 0; i < outSamples; i++)
@@ -659,7 +682,14 @@ public sealed class EqualizerAudioPlayer : IDisposable
                     if (sample > 0.99f) sample = 0.99f;
                     else if (sample < -0.99f) sample = -0.99f;
                     buffer[offset + i] = sample;
+                    sumSq += sample * sample;
                 }
+            }
+            if (outSamples > 0)
+            {
+                float rms = (float)Math.Sqrt(sumSq / outSamples);
+                float norm = Math.Clamp(rms * 3.2f, 0f, 1f);
+                _liveLevel = _liveLevel * 0.65f + norm * 0.35f;
             }
             return outSamples;
         }

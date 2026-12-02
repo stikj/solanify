@@ -132,6 +132,27 @@ public partial class App : Application
                     Log("[FAIL] 5. ForYou or ThemeColorHelper check failed");
                     allOk = false;
                 }
+
+                // 6. Expanded Search (100 songs, 30 playlists, Load More, playlist tracks)
+                var search1 = await spotify.SearchCombinedAsync("the weeknd", trackLimit: 100, trackOffset: 0, playlistLimit: 30, playlistOffset: 0);
+                var search2 = await spotify.SearchCombinedAsync("the weeknd", trackLimit: 60, trackOffset: search1.Tracks.Count, fetchTracks: true, fetchPlaylists: false);
+                var plTracks = search1.Playlists.Count > 0
+                    ? await spotify.GetSearchPlaylistTracksAsync(search1.Playlists[0], 50)
+                    : new System.Collections.Generic.List<TrackItem>();
+
+                if (search1.Tracks.Count >= 70 && search1.Playlists.Count >= 20 && search2.Tracks.Count > 0 && plTracks.Count > 0)
+                {
+                    string sampleSongs = string.Join(", ", search1.Tracks.Take(3).Select(t => $"'{t.Title}' ({t.Artist})"));
+                    string samplePls = string.Join(", ", search1.Playlists.Take(3).Select(p => $"'{p.Name}' ({p.TrackCount})"));
+                    Log($"[PASS] 6. Search OK [{search1.SourceLabel}]: page1={search1.Tracks.Count} songs + {search1.Playlists.Count} playlists, page2=+{search2.Tracks.Count} songs, openPlaylist='{search1.Playlists[0].Name}' ({plTracks.Count} tracks)");
+                    Log($"       Sample Songs: {sampleSongs}");
+                    Log($"       Sample Playlists: {samplePls}");
+                }
+                else
+                {
+                    Log($"[FAIL] 6. Search check failed (src={search1.SourceLabel}, t1={search1.Tracks.Count}, p1={search1.Playlists.Count}, t2={search2.Tracks.Count}, plTracks={plTracks.Count})");
+                    allOk = false;
+                }
             }
         }
         catch (Exception ex)

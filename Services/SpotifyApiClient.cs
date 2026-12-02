@@ -305,39 +305,66 @@ public sealed class SpotifyApiClient
         return list;
     }
 
-    public async Task<List<TrackItem>> SearchTracksAsync(string query, int limit = 20, CancellationToken ct = default)
+    public Task<List<TrackItem>> SearchTracksAsync(string query, int limit, CancellationToken ct) =>
+        SearchTracksAsync(query, limit, 0, ct);
+
+    public async Task<List<TrackItem>> SearchTracksAsync(string query, int limit = 50, int offset = 0, CancellationToken ct = default)
     {
         var list = new List<TrackItem>();
-        int remaining = Math.Clamp(limit, 1, 20);
-        int offset = 0;
+        int target = Math.Clamp(limit, 1, 100);
+        int baseOffset = Math.Max(0, offset);
         try
         {
-            while (remaining > 0)
+            // 2026 Spotify Web API search limit max = 10 per request.
+            // Fetch pages concurrently in batches of 5 for fast 50-track loading.
+            var pageOffsets = new List<(int Offset, int PageSize)>();
+            int rem = target;
+            int cur = baseOffset;
+            while (rem > 0)
             {
-                int page = Math.Min(10, remaining); // 2026 Spotify Web API search limit max = 10
-                string url = $"https://api.spotify.com/v1/search?q={Uri.EscapeDataString(query)}&type=track&limit={page}&offset={offset}";
-                using var doc = await GetJsonAsync(url, ct);
-                if (doc == null) break;
+                int page = Math.Min(10, rem);
+                pageOffsets.Add((cur, page));
+                cur += page;
+                rem -= page;
+            }
 
-                int addedThisPage = 0;
-                if (doc.RootElement.TryGetProperty("tracks", out var tracks) &&
-                    tracks.ValueKind == JsonValueKind.Object &&
-                    tracks.TryGetProperty("items", out var items) &&
-                    items.ValueKind == JsonValueKind.Array)
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int b = 0; b < pageOffsets.Count; b += 5)
+            {
+                var batch = pageOffsets.Skip(b).Take(5).ToArray();
+                var tasks = batch.Select(async p =>
                 {
-                    foreach (var tr in items.EnumerateArray())
+                    string url = $"https://api.spotify.com/v1/search?q={Uri.EscapeDataString(query)}&type=track&limit={p.PageSize}&offset={p.Offset}";
+                    using var doc = await GetJsonAsync(url, ct);
+                    var pageTracks = new List<TrackItem>();
+                    if (doc != null &&
+                        doc.RootElement.TryGetProperty("tracks", out var tracks) &&
+                        tracks.ValueKind == JsonValueKind.Object &&
+                        tracks.TryGetProperty("items", out var items) &&
+                        items.ValueKind == JsonValueKind.Array)
                     {
-                        var parsed = ParseTrack(tr);
-                        if (parsed != null)
+                        foreach (var tr in items.EnumerateArray())
                         {
-                            list.Add(parsed);
-                            addedThisPage++;
+                            if (tr.ValueKind != JsonValueKind.Object) continue;
+                            var parsed = ParseTrack(tr);
+                            if (parsed != null) pageTracks.Add(parsed);
                         }
                     }
+                    return pageTracks;
+                }).ToArray();
+
+                var results = await Task.WhenAll(tasks);
+                bool hitEnd = false;
+                for (int i = 0; i < results.Length; i++)
+                {
+                    foreach (var tr in results[i])
+                    {
+                        string key = !string.IsNullOrWhiteSpace(tr.Id) ? tr.Id : $"{tr.Title}|{tr.Artist}";
+                        if (seen.Add(key)) list.Add(tr);
+                    }
+                    if (results[i].Count < batch[i].PageSize) hitEnd = true;
                 }
-                if (addedThisPage < page) break;
-                remaining -= addedThisPage;
-                offset += page;
+                if (hitEnd || list.Count >= target) break;
             }
         }
         catch (Exception ex)
@@ -345,6 +372,455 @@ public sealed class SpotifyApiClient
             AppLogger.Log("SpotifyApi.Search", ex);
         }
         return list;
+    }
+
+    public async Task<List<PlaylistItem>> SearchPlaylistsAsync(string query, int limit = 12, int offset = 0, CancellationToken ct = default)
+    {
+        var list = new List<PlaylistItem>();
+        int target = Math.Clamp(limit, 1, 50);
+        int baseOffset = Math.Max(0, offset);
+        try
+        {
+            var pageOffsets = new List<(int Offset, int PageSize)>();
+            int rem = target;
+            int cur = baseOffset;
+            while (rem > 0)
+            {
+                int page = Math.Min(10, rem);
+                pageOffsets.Add((cur, page));
+                cur += page;
+                rem -= page;
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int b = 0; b < pageOffsets.Count; b += 4)
+            {
+                var batch = pageOffsets.Skip(b).Take(4).ToArray();
+                var tasks = batch.Select(async p =>
+                {
+                    string url = $"https://api.spotify.com/v1/search?q={Uri.EscapeDataString(query)}&type=playlist&limit={p.PageSize}&offset={p.Offset}";
+                    using var doc = await GetJsonAsync(url, ct);
+                    var pagePls = new List<PlaylistItem>();
+                    if (doc != null &&
+                        doc.RootElement.TryGetProperty("playlists", out var pls) &&
+                        pls.ValueKind == JsonValueKind.Object &&
+                        pls.TryGetProperty("items", out var items) &&
+                        items.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in items.EnumerateArray())
+                        {
+                            if (el.ValueKind != JsonValueKind.Object) continue;
+                            var pl = ParsePlaylist(el);
+                            if (pl != null) pagePls.Add(pl);
+                        }
+                    }
+                    return pagePls;
+                }).ToArray();
+
+                var results = await Task.WhenAll(tasks);
+                bool hitEnd = false;
+                for (int i = 0; i < results.Length; i++)
+                {
+                    foreach (var pl in results[i])
+                    {
+                        if (seen.Add(pl.Id)) list.Add(pl);
+                    }
+                    if (results[i].Count == 0) hitEnd = true;
+                }
+                if (hitEnd || list.Count >= target) break;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log("SpotifyApi.SearchPlaylists", ex);
+        }
+        return list;
+    }
+
+    private static PlaylistItem? ParsePlaylist(JsonElement el)
+    {
+        string id = el.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.String ? (idP.GetString() ?? "") : "";
+        string name = el.TryGetProperty("name", out var nP) && nP.ValueKind == JsonValueKind.String ? (nP.GetString() ?? "") : "";
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name)) return null;
+
+        string owner = "";
+        if (el.TryGetProperty("owner", out var own) && own.ValueKind == JsonValueKind.Object)
+        {
+            if (own.TryGetProperty("display_name", out var dn) && dn.ValueKind == JsonValueKind.String)
+                owner = dn.GetString() ?? "";
+            else if (own.TryGetProperty("id", out var oid) && oid.ValueKind == JsonValueKind.String)
+                owner = oid.GetString() ?? "";
+        }
+
+        string thumb = "";
+        if (el.TryGetProperty("images", out var imgs) && imgs.ValueKind == JsonValueKind.Array && imgs.GetArrayLength() > 0)
+        {
+            var chosen = imgs.GetArrayLength() > 1 ? imgs[1] : imgs[0];
+            if (chosen.ValueKind == JsonValueKind.Object && chosen.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String)
+                thumb = u.GetString() ?? "";
+        }
+
+        int total = 0;
+        if (el.TryGetProperty("items", out var itObj) && itObj.ValueKind == JsonValueKind.Object &&
+            itObj.TryGetProperty("total", out var tot1) && tot1.ValueKind == JsonValueKind.Number)
+            total = tot1.GetInt32();
+        else if (el.TryGetProperty("tracks", out var trObj) && trObj.ValueKind == JsonValueKind.Object &&
+            trObj.TryGetProperty("total", out var tot2) && tot2.ValueKind == JsonValueKind.Number)
+            total = tot2.GetInt32();
+
+        string extUrl = $"https://open.spotify.com/playlist/{id}";
+        if (el.TryGetProperty("external_urls", out var ext) && ext.ValueKind == JsonValueKind.Object &&
+            ext.TryGetProperty("spotify", out var spu) && spu.ValueKind == JsonValueKind.String)
+            extUrl = spu.GetString() ?? extUrl;
+
+        return new PlaylistItem
+        {
+            Id = id,
+            Name = name,
+            Owner = string.IsNullOrWhiteSpace(owner) ? "Spotify" : owner,
+            ThumbnailUrl = thumb,
+            TrackCount = total,
+            Source = "spotify",
+            ExternalUrl = extUrl,
+            IsLocalOnly = true
+        };
+    }
+
+    public async Task<(List<TrackItem> Tracks, bool HasMore)> SearchPublicCatalogTracksAsync(
+        string query, int limit = 100, int offset = 0, CancellationToken ct = default)
+    {
+        var list = new List<TrackItem>();
+        bool hasMore = false;
+        int target = Math.Clamp(limit, 1, 150);
+        int baseIndex = Math.Max(0, offset);
+        try
+        {
+            var pages = new List<(int Index, int Size)>();
+            int rem = target;
+            int cur = baseIndex;
+            while (rem > 0)
+            {
+                int sz = Math.Min(50, rem);
+                pages.Add((cur, sz));
+                cur += sz;
+                rem -= sz;
+            }
+
+            var tasks = pages.Select(async p =>
+            {
+                string url = $"https://api.deezer.com/search/track?q={Uri.EscapeDataString(query)}&limit={p.Size}&index={p.Index}";
+                using var resp = await _http.GetAsync(url, ct);
+                var pageTracks = new List<TrackItem>();
+                bool pageNext = false;
+                if (!resp.IsSuccessStatusCode) return (pageTracks, false);
+
+                using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("next", out var nextP) && nextP.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nextP.GetString()))
+                    pageNext = true;
+
+                if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in data.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var tr = ParseDeezerTrack(item);
+                        if (tr != null) pageTracks.Add(tr);
+                    }
+                }
+                return (pageTracks, pageNext);
+            }).ToArray();
+
+            var results = await Task.WhenAll(tasks);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (pageTracks, pageNext) in results)
+            {
+                foreach (var tr in pageTracks)
+                {
+                    if (seen.Add($"{tr.Title}|{tr.Artist}"))
+                        list.Add(tr);
+                }
+                hasMore = pageNext;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log("SpotifyApi.PublicCatalogTracks", ex);
+        }
+        return (list, hasMore);
+    }
+
+    public async Task<(List<PlaylistItem> Playlists, bool HasMore)> SearchPublicCatalogPlaylistsAsync(
+        string query, int limit = 30, int offset = 0, CancellationToken ct = default)
+    {
+        var list = new List<PlaylistItem>();
+        bool hasMore = false;
+        int target = Math.Clamp(limit, 1, 60);
+        int baseIndex = Math.Max(0, offset);
+        try
+        {
+            var pages = new List<(int Index, int Size)>();
+            int rem = target;
+            int cur = baseIndex;
+            while (rem > 0)
+            {
+                int sz = Math.Min(25, rem);
+                pages.Add((cur, sz));
+                cur += sz;
+                rem -= sz;
+            }
+
+            var tasks = pages.Select(async p =>
+            {
+                string url = $"https://api.deezer.com/search/playlist?q={Uri.EscapeDataString(query)}&limit={p.Size}&index={p.Index}";
+                using var resp = await _http.GetAsync(url, ct);
+                var pagePls = new List<PlaylistItem>();
+                bool pageNext = false;
+                if (!resp.IsSuccessStatusCode) return (pagePls, false);
+
+                using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("next", out var nextP) && nextP.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nextP.GetString()))
+                    pageNext = true;
+
+                if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in data.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        long idNum = item.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.Number ? idP.GetInt64() : 0;
+                        string title = item.TryGetProperty("title", out var tP) && tP.ValueKind == JsonValueKind.String ? (tP.GetString() ?? "") : "";
+                        if (idNum <= 0 || string.IsNullOrWhiteSpace(title)) continue;
+
+                        int nbTracks = item.TryGetProperty("nb_tracks", out var nbP) && nbP.ValueKind == JsonValueKind.Number ? nbP.GetInt32() : 0;
+                        string thumb = "";
+                        if (item.TryGetProperty("picture_medium", out var pm) && pm.ValueKind == JsonValueKind.String)
+                            thumb = pm.GetString() ?? "";
+                        else if (item.TryGetProperty("picture_big", out var pb) && pb.ValueKind == JsonValueKind.String)
+                            thumb = pb.GetString() ?? "";
+
+                        string owner = "Curated";
+                        if (item.TryGetProperty("user", out var uObj) && uObj.ValueKind == JsonValueKind.Object &&
+                            uObj.TryGetProperty("name", out var un) && un.ValueKind == JsonValueKind.String &&
+                            !string.IsNullOrWhiteSpace(un.GetString()))
+                            owner = un.GetString()!;
+
+                        string link = item.TryGetProperty("link", out var lP) && lP.ValueKind == JsonValueKind.String ? (lP.GetString() ?? "") : "";
+
+                        pagePls.Add(new PlaylistItem
+                        {
+                            Id = $"dz_pl:{idNum}",
+                            Name = title,
+                            Owner = owner,
+                            ThumbnailUrl = thumb,
+                            TrackCount = nbTracks,
+                            Source = "deezer",
+                            ExternalUrl = link,
+                            IsLocalOnly = true
+                        });
+                    }
+                }
+                return (pagePls, pageNext);
+            }).ToArray();
+
+            var results = await Task.WhenAll(tasks);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (pagePls, pageNext) in results)
+            {
+                foreach (var pl in pagePls)
+                {
+                    if (seen.Add(pl.Id)) list.Add(pl);
+                }
+                hasMore = pageNext;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log("SpotifyApi.PublicCatalogPlaylists", ex);
+        }
+        return (list, hasMore);
+    }
+
+    public async Task<List<TrackItem>> GetPublicCatalogPlaylistTracksAsync(string playlistId, int maxTracks = 200, CancellationToken ct = default)
+    {
+        var list = new List<TrackItem>();
+        string rawId = playlistId.StartsWith("dz_pl:", StringComparison.OrdinalIgnoreCase)
+            ? playlistId[6..]
+            : playlistId;
+        if (string.IsNullOrWhiteSpace(rawId)) return list;
+
+        string? nextUrl = $"https://api.deezer.com/playlist/{Uri.EscapeDataString(rawId)}/tracks?limit=100";
+        try
+        {
+            while (!string.IsNullOrEmpty(nextUrl) && list.Count < maxTracks)
+            {
+                using var resp = await _http.GetAsync(nextUrl, ct);
+                if (!resp.IsSuccessStatusCode) break;
+
+                using var stream = await resp.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in data.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var tr = ParseDeezerTrack(item);
+                        if (tr != null) list.Add(tr);
+                        if (list.Count >= maxTracks) break;
+                    }
+                }
+
+                nextUrl = root.TryGetProperty("next", out var nP) && nP.ValueKind == JsonValueKind.String
+                    ? nP.GetString()
+                    : null;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log("SpotifyApi.PublicCatalogPlaylistTracks", ex);
+        }
+        return list;
+    }
+
+    private static TrackItem? ParseDeezerTrack(JsonElement item)
+    {
+        long idNum = item.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.Number ? idP.GetInt64() : 0;
+        string title = item.TryGetProperty("title", out var tP) && tP.ValueKind == JsonValueKind.String ? (tP.GetString() ?? "") : "";
+        if (idNum <= 0 || string.IsNullOrWhiteSpace(title)) return null;
+
+        string artist = "Unknown Artist";
+        if (item.TryGetProperty("artist", out var aObj) && aObj.ValueKind == JsonValueKind.Object &&
+            aObj.TryGetProperty("name", out var an) && an.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(an.GetString()))
+            artist = an.GetString()!;
+
+        string album = "";
+        string thumb = "";
+        if (item.TryGetProperty("album", out var albObj) && albObj.ValueKind == JsonValueKind.Object)
+        {
+            if (albObj.TryGetProperty("title", out var at) && at.ValueKind == JsonValueKind.String)
+                album = at.GetString() ?? "";
+            if (albObj.TryGetProperty("cover_medium", out var cm) && cm.ValueKind == JsonValueKind.String)
+                thumb = cm.GetString() ?? "";
+            else if (albObj.TryGetProperty("cover_big", out var cb) && cb.ValueKind == JsonValueKind.String)
+                thumb = cb.GetString() ?? "";
+        }
+
+        int durSec = item.TryGetProperty("duration", out var dP) && dP.ValueKind == JsonValueKind.Number ? dP.GetInt32() : 0;
+        string link = item.TryGetProperty("link", out var lP) && lP.ValueKind == JsonValueKind.String ? (lP.GetString() ?? "") : "";
+
+        return new TrackItem
+        {
+            Id = $"dz:{idNum}",
+            Title = title,
+            Artist = artist,
+            Album = album,
+            ThumbnailUrl = thumb,
+            SpotifyUrl = link,
+            DurationMs = durSec * 1000
+        };
+    }
+
+    public async Task<SearchPageResult> SearchCombinedAsync(
+        string query,
+        int trackLimit = 50,
+        int trackOffset = 0,
+        int playlistLimit = 12,
+        int playlistOffset = 0,
+        bool fetchTracks = true,
+        bool fetchPlaylists = true,
+        CancellationToken ct = default)
+    {
+        var tracks = new List<TrackItem>();
+        var playlists = new List<PlaylistItem>();
+        bool hasMoreTracks = false;
+        bool hasMorePlaylists = false;
+        string sourceLabel = "";
+
+        if (_auth.HasSavedSession)
+        {
+            var tTask = fetchTracks
+                ? SearchTracksAsync(query, trackLimit, trackOffset, ct)
+                : Task.FromResult(new List<TrackItem>());
+            var pTask = fetchPlaylists
+                ? SearchPlaylistsAsync(query, playlistLimit, playlistOffset, ct)
+                : Task.FromResult(new List<PlaylistItem>());
+
+            await Task.WhenAll(tTask, pTask);
+            tracks = tTask.Result;
+            playlists = pTask.Result;
+            hasMoreTracks = fetchTracks && tracks.Count >= Math.Max(10, trackLimit - 5);
+            hasMorePlaylists = fetchPlaylists && playlists.Count >= Math.Max(4, playlistLimit - 2);
+            if (tracks.Count > 0 || playlists.Count > 0)
+                sourceLabel = "Spotify";
+        }
+
+        // Public music catalog fallback (for non-logged-in users or if Spotify returns empty/restricted)
+        bool needPublicTracks = fetchTracks && tracks.Count == 0;
+        bool needPublicPlaylists = fetchPlaylists && playlists.Count == 0;
+        if (needPublicTracks || needPublicPlaylists)
+        {
+            var ptTask = needPublicTracks
+                ? SearchPublicCatalogTracksAsync(query, trackLimit, trackOffset, ct)
+                : Task.FromResult((new List<TrackItem>(), false));
+            var ppTask = needPublicPlaylists
+                ? SearchPublicCatalogPlaylistsAsync(query, playlistLimit, playlistOffset, ct)
+                : Task.FromResult((new List<PlaylistItem>(), false));
+
+            await Task.WhenAll(ptTask, ppTask);
+            if (needPublicTracks)
+            {
+                tracks = ptTask.Result.Item1;
+                hasMoreTracks = ptTask.Result.Item2;
+            }
+            if (needPublicPlaylists)
+            {
+                playlists = ppTask.Result.Item1;
+                hasMorePlaylists = ppTask.Result.Item2;
+            }
+
+            if (string.IsNullOrEmpty(sourceLabel) && (tracks.Count > 0 || playlists.Count > 0))
+                sourceLabel = "Music Catalog";
+            else if (!string.IsNullOrEmpty(sourceLabel) && (needPublicTracks || needPublicPlaylists) && (ptTask.Result.Item1.Count > 0 || ppTask.Result.Item1.Count > 0))
+                sourceLabel = "Spotify + Catalog";
+        }
+
+        return new SearchPageResult
+        {
+            Tracks = tracks,
+            Playlists = playlists,
+            HasMoreTracks = hasMoreTracks,
+            HasMorePlaylists = hasMorePlaylists,
+            SourceLabel = sourceLabel
+        };
+    }
+
+    public async Task<List<TrackItem>> GetSearchPlaylistTracksAsync(PlaylistItem playlist, int maxTracks = 200, CancellationToken ct = default)
+    {
+        if (playlist.Id.StartsWith("dz_pl:", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(playlist.Source, "deezer", StringComparison.OrdinalIgnoreCase))
+        {
+            return await GetPublicCatalogPlaylistTracksAsync(playlist.Id, maxTracks, ct);
+        }
+
+        string spId = playlist.Id;
+        if (spId.StartsWith("pub_pl:", StringComparison.OrdinalIgnoreCase))
+            spId = spId[7..];
+
+        if (_auth.HasSavedSession)
+        {
+            var authedTracks = await GetPlaylistTracksAsync(spId, maxTracks, ct);
+            if (authedTracks.Count > 0) return authedTracks;
+        }
+
+        var (_, embedTracks) = await ScrapePublicEmbedAsync("playlist", spId, ct);
+        return embedTracks;
     }
 
     public async Task<bool> SetTrackLikedAsync(string trackId, bool liked, CancellationToken ct = default)
