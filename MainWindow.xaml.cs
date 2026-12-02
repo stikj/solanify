@@ -75,6 +75,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _eqSaveTimer;
     private readonly DispatcherTimer _rpcRetryTimer;
     private readonly DispatcherTimer _suggestTimer;
+    private readonly DispatcherTimer _updatePollTimer;
     private CancellationTokenSource? _playCts;
     private CancellationTokenSource? _loginCts;
     private CancellationTokenSource? _suggestCts;
@@ -160,6 +161,14 @@ public partial class MainWindow : Window
         };
         _rpcRetryTimer.Start();
 
+        _updatePollTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(3) };
+        _updatePollTimer.Tick += async (_, _) =>
+        {
+            if (_pendingUpdate == null && !_isUpdating)
+                await CheckForUpdatesAsync(userInitiated: false);
+        };
+        _updatePollTimer.Start();
+
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
     }
@@ -206,12 +215,13 @@ public partial class MainWindow : Window
             SetStatus("Checking GitHub for updates...");
         }
 
-        var info = await _updater.CheckForUpdateAsync();
+        var info = await _updater.CheckForUpdateAsync(useEtag: !userInitiated);
         if (CheckUpdatesBtn != null) CheckUpdatesBtn.IsEnabled = true;
 
         if (info != null)
         {
             _pendingUpdate = info;
+            _updatePollTimer.Stop();
             UpdateBannerText.Text = $"✨ Solanify {info.TagName} is available!";
             UpdateNowBtn.Content = "Update Now";
             UpdateNowBtn.IsEnabled = true;
@@ -526,6 +536,7 @@ public partial class MainWindow : Window
         _uiTimer.Stop();
         _syncTimer.Stop();
         _suggestTimer.Stop();
+        _updatePollTimer.Stop();
         _settings.Save();
         StopSingleVideo();
         _mediaKeys.Dispose();

@@ -9,7 +9,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>Solanify</AssemblyName>
     <RootNamespace>SpotLite</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <ApplicationIcon>Assets\solanify.ico</ApplicationIcon>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <GCConserveMemory>9</GCConserveMemory>
@@ -20,7 +20,7 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="TagLibSharp" Version="2.3.0" />
-    <PackageReference Include="YoutubeExplode" Version="6.5.4" />
+    <PackageReference Include="YoutubeExplode" Version="6.6.4" />
   </ItemGroup>
 
   <ItemGroup>

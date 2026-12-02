@@ -45,6 +45,11 @@ jobs:
         run: |
           dotnet publish Solanify.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ steps.ver.outputs.version }} -p:DebugType=None -p:DebugSymbols=false -o publish
 
+      - name: Bundle yt-dlp.exe Fallback
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "publish\yt-dlp.exe"
+
       - name: Zip Solanify.zip
         shell: pwsh
         run: |

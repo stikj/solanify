@@ -25,6 +25,7 @@ public sealed class AutoUpdaterService
     private const string AssetFileName = "Solanify.zip";
 
     private readonly HttpClient _http;
+    private string? _lastEtag;
 
     public static Version CurrentVersion
     {
@@ -43,13 +44,21 @@ public sealed class AutoUpdaterService
         _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
     }
 
-    public async Task<UpdateInfo?> CheckForUpdateAsync(CancellationToken ct = default)
+    public async Task<UpdateInfo?> CheckForUpdateAsync(bool useEtag = true, CancellationToken ct = default)
     {
         try
         {
             string apiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
-            using var resp = await _http.GetAsync(apiUrl, ct).ConfigureAwait(false);
+            using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            if (useEtag && !string.IsNullOrWhiteSpace(_lastEtag))
+                req.Headers.TryAddWithoutValidation("If-None-Match", _lastEtag);
+
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotModified) return null;
             if (!resp.IsSuccessStatusCode) return null;
+
+            if (resp.Headers.ETag != null)
+                _lastEtag = resp.Headers.ETag.Tag;
 
             string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
