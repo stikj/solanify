@@ -475,6 +475,20 @@ VALUES ($pid, $tid, $t, $a, $al, $th, $u, $d, $o)";
         }
     }
 
+    public void DeleteYouTubeMatch(string spotifyTrackId)
+    {
+        if (string.IsNullOrWhiteSpace(spotifyTrackId)) return;
+        lock (_dbLock)
+        {
+            using var conn = new SqliteConnection(_connStr);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM yt_matches WHERE spotify_id = $sid";
+            cmd.Parameters.AddWithValue("$sid", spotifyTrackId);
+            cmd.ExecuteNonQuery();
+        }
+    }
+
     public void RecordPlay(TrackItem track, int secondsPlayed)
     {
         if (secondsPlayed < 10) return;

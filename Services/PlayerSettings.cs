@@ -38,6 +38,8 @@ public sealed class PlayerSettings
     public double BlurBgBrightness { get; set; } = 0.68;
     public double WindowOpacity { get; set; } = 1.0;
     public bool AutoRadioEnabled { get; set; } = true;
+    public bool GaplessEnabled { get; set; } = true;
+    public double CrossfadeSeconds { get; set; } = 3.0;
 
     private static string SettingsDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Solanify");
@@ -86,6 +88,7 @@ public sealed class PlayerSettings
                     s.GradientIntensity = Math.Clamp(s.GradientIntensity, 0.0, 1.0);
                     s.BlurBgBrightness = Math.Clamp(s.BlurBgBrightness, 0.25, 0.95);
                     s.WindowOpacity = Math.Clamp(s.WindowOpacity, 0.78, 1.0);
+                    s.CrossfadeSeconds = Math.Clamp(s.CrossfadeSeconds, 0.0, 6.0);
                     return s;
                 }
             }

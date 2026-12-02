@@ -2,11 +2,13 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -64,6 +66,12 @@ public sealed class AudioResolverService
         return Path.Combine(CacheDirectory, $"{safeId}.m4a");
     }
 
+    public static string GetSafeMp3CachePath(string trackId)
+    {
+        string safeId = Regex.Replace(trackId ?? "track", @"[^A-Za-z0-9_\-]", "_");
+        return Path.Combine(CacheDirectory, $"{safeId}.mp3");
+    }
+
     public static string GetDownloadFilePath(TrackItem track, string? folder = null)
     {
         string dir = string.IsNullOrWhiteSpace(folder) ? DefaultDownloadDirectory : folder;
@@ -89,7 +97,9 @@ public sealed class AudioResolverService
         try
         {
             if (!Directory.Exists(CacheDirectory)) return (0, 0);
-            var files = new DirectoryInfo(CacheDirectory).GetFiles("*.m4a");
+            var files = new DirectoryInfo(CacheDirectory).GetFiles("*.m4a")
+                .Concat(new DirectoryInfo(CacheDirectory).GetFiles("*.mp3"))
+                .ToArray();
             long bytes = files.Sum(f => f.Length);
             return (files.Length, bytes / (1024.0 * 1024.0));
         }
@@ -216,50 +226,37 @@ public sealed class AudioResolverService
 
         try
         {
-            string exe = FindYtDlpExecutable();
-            var psi = new ProcessStartInfo
+            string output = await RunYtDlpCaptureStdoutAsync(
+                new[] { "--flat-playlist", "--dump-json", "--no-warnings", $"ytsearch{limit}:{query}" },
+                TimeSpan.FromSeconds(12), ct);
+            foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                FileName = exe,
-                Arguments = $"--flat-playlist --dump-json --no-warnings \"ytsearch{limit}:{EscapeArg(query)}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc != null)
-            {
-                string output = await proc.StandardOutput.ReadToEndAsync(ct);
-                await proc.WaitForExitAsync(ct);
-                foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                try
                 {
-                    try
-                    {
-                        using var doc = JsonDocument.Parse(line);
-                        var r = doc.RootElement;
-                        string vid = r.TryGetProperty("id", out var idP) ? (idP.GetString() ?? "") : "";
-                        string title = r.TryGetProperty("title", out var tP) ? (tP.GetString() ?? "") : "";
-                        if (string.IsNullOrWhiteSpace(vid) || string.IsNullOrWhiteSpace(title)) continue;
-                        string artist = r.TryGetProperty("uploader", out var uP) ? (uP.GetString() ?? "YouTube") : "YouTube";
-                        int durMs = r.TryGetProperty("duration", out var dP) && dP.ValueKind == JsonValueKind.Number
-                            ? (int)(dP.GetDouble() * 1000)
-                            : 0;
-                        string thumb = r.TryGetProperty("thumbnail", out var thP) ? (thP.GetString() ?? "") : $"https://i.ytimg.com/vi/{vid}/hqdefault.jpg";
+                    using var doc = JsonDocument.Parse(line);
+                    var r = doc.RootElement;
+                    string vid = r.TryGetProperty("id", out var idP) ? (idP.GetString() ?? "") : "";
+                    string title = r.TryGetProperty("title", out var tP) ? (tP.GetString() ?? "") : "";
+                    if (string.IsNullOrWhiteSpace(vid) || string.IsNullOrWhiteSpace(title)) continue;
+                    string artist = r.TryGetProperty("uploader", out var uP) ? (uP.GetString() ?? "YouTube") : "YouTube";
+                    int durMs = r.TryGetProperty("duration", out var dP) && dP.ValueKind == JsonValueKind.Number
+                        ? (int)(dP.GetDouble() * 1000)
+                        : 0;
+                    string thumb = r.TryGetProperty("thumbnail", out var thP) ? (thP.GetString() ?? "") : $"https://i.ytimg.com/vi/{vid}/hqdefault.jpg";
 
-                        results.Add(new TrackItem
-                        {
-                            Id = $"yt:{vid}",
-                            Title = title,
-                            Artist = artist,
-                            Album = "YouTube Audio",
-                            ThumbnailUrl = thumb,
-                            SpotifyUrl = $"https://www.youtube.com/watch?v={vid}",
-                            DurationMs = durMs,
-                            YouTubeVideoId = vid
-                        });
-                    }
-                    catch { }
+                    results.Add(new TrackItem
+                    {
+                        Id = $"yt:{vid}",
+                        Title = title,
+                        Artist = artist,
+                        Album = "YouTube Audio",
+                        ThumbnailUrl = thumb,
+                        SpotifyUrl = $"https://www.youtube.com/watch?v={vid}",
+                        DurationMs = durMs,
+                        YouTubeVideoId = vid
+                    });
                 }
+                catch { }
             }
         }
         catch (Exception ex)
@@ -306,19 +303,30 @@ public sealed class AudioResolverService
             try { File.Delete(localPath); } catch { }
         }
 
+        string mp3Path = GetSafeMp3CachePath(track.Id);
+        if (File.Exists(mp3Path))
+        {
+            if (IsValidMediaFoundationAudioFile(mp3Path))
+            {
+                try { File.SetLastWriteTimeUtc(mp3Path, DateTime.UtcNow); } catch { }
+                return new ResolvedAudio(new Uri(mp3Path), "Preview", track.YouTubeVideoId ?? "", true);
+            }
+            try { File.Delete(mp3Path); } catch { }
+        }
+
         if (!ct.CanBeCanceled)
         {
             string key = $"{track.Id}:{(forceLocalFile ? "L" : "S")}";
             if (_inFlightResolve.TryGetValue(key, out var existing))
                 return await existing;
 
-            var sharedTask = ResolveAudioCoreAsync(track, localPath, forceLocalFile, ct);
+            var sharedTask = ResolveAudioCoreAsync(track, localPath, mp3Path, forceLocalFile, ct);
             _inFlightResolve[key] = sharedTask;
             try { return await sharedTask; }
             finally { _inFlightResolve.TryRemove(key, out _); }
         }
 
-        return await ResolveAudioCoreAsync(track, localPath, forceLocalFile, ct);
+        return await ResolveAudioCoreAsync(track, localPath, mp3Path, forceLocalFile, ct);
     }
 
     public void InvalidateTrackCache(string trackId, bool deleteDiskCache = false)
@@ -327,10 +335,13 @@ public sealed class AudioResolverService
         _urlMemo.TryRemove(trackId, out _);
         if (deleteDiskCache)
         {
+            _db.DeleteYouTubeMatch(trackId);
             try
             {
                 string p = GetSafeCachePath(trackId);
                 if (File.Exists(p)) File.Delete(p);
+                string mp3 = GetSafeMp3CachePath(trackId);
+                if (File.Exists(mp3)) File.Delete(mp3);
             }
             catch { }
         }
@@ -560,7 +571,7 @@ public sealed class AudioResolverService
     }
 
     private async Task<ResolvedAudio?> ResolveAudioCoreAsync(
-        TrackItem track, string localPath, bool forceLocalFile, CancellationToken ct)
+        TrackItem track, string localPath, string mp3Path, bool forceLocalFile, CancellationToken ct)
     {
         Uri? verifiedUri = null;
         string engine = "";
@@ -623,11 +634,16 @@ public sealed class AudioResolverService
                 }
             }
 
-            // If not found on YouTube (e.g. indie/lo-fi/remix), check SoundCloud with strict relevance match
-            if (verifiedUri == null && string.IsNullOrWhiteSpace(videoId))
+            // Fallback to SoundCloud (works for indie/lo-fi/remixes + HLS-only uploads) whenever YouTube didn't resolve
+            if (verifiedUri == null)
             {
                 if (ct.IsCancellationRequested) return null;
-                var scUri = await TryResolveSoundCloudMatchedAsync(track, ct);
+                var (scUri, downloadedLocal) = await TryResolveOrDownloadSoundCloudMatchedAsync(track, localPath, ct);
+                if (downloadedLocal && scUri != null)
+                {
+                    PruneCache();
+                    return new ResolvedAudio(scUri, "SoundCloud", videoId, IsLocalFile: true);
+                }
                 if (scUri != null)
                 {
                     var (probeOk, dashEdts) = await ProbeStreamFastAsync(scUri, ct);
@@ -640,20 +656,41 @@ public sealed class AudioResolverService
                 }
             }
 
+            // Last resort for Spotify-exclusive tracks (no YouTube or SoundCloud upload anywhere): 30s Spotify Embed preview
+            if (verifiedUri == null)
+            {
+                if (ct.IsCancellationRequested) return null;
+                var previewUri = await GetSpotifyEmbedPreviewUrlAsync(track, ct);
+                if (previewUri != null)
+                {
+                    var (probeOk, _) = await ProbeStreamFastAsync(previewUri, ct);
+                    if (probeOk)
+                    {
+                        verifiedUri = previewUri;
+                        engine = "Preview";
+                        needsDashFix = false;
+                    }
+                }
+            }
+
             if (verifiedUri != null)
                 _urlMemo[track.Id] = (verifiedUri, DateTimeOffset.UtcNow.AddMinutes(20), engine, videoId, needsDashFix);
         }
 
         if (verifiedUri == null || ct.IsCancellationRequested) return null;
 
+        string targetDiskPath = engine == "Preview" || verifiedUri.AbsolutePath.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase)
+            ? mp3Path
+            : localPath;
+
         if (!forceLocalFile && !needsDashFix)
         {
-            StartBackgroundCacheDownload(track.Id, verifiedUri, localPath);
+            StartBackgroundCacheDownload(track.Id, verifiedUri, targetDiskPath);
             return new ResolvedAudio(verifiedUri, engine, videoId, IsLocalFile: false);
         }
 
-        bool ok = await DownloadToCacheParallelAsync(verifiedUri, localPath, ct);
-        if (!ok && !ct.IsCancellationRequested && !string.IsNullOrWhiteSpace(videoId))
+        bool ok = await DownloadToCacheParallelAsync(verifiedUri, targetDiskPath, ct);
+        if (!ok && !ct.IsCancellationRequested && !string.IsNullOrWhiteSpace(videoId) && engine != "Preview")
         {
             _urlMemo.TryRemove(track.Id, out _);
             var fresh = await TryResolveViaYtDlpAsync($"https://www.youtube.com/watch?v={videoId}", ct);
@@ -663,18 +700,23 @@ public sealed class AudioResolverService
                 if (probeOk)
                 {
                     ok = await DownloadToCacheParallelAsync(fresh, localPath, ct);
-                    if (ok) _urlMemo[track.Id] = (fresh, DateTimeOffset.UtcNow.AddMinutes(20), "yt-dlp", videoId, dashEdts);
+                    if (ok)
+                    {
+                        _urlMemo[track.Id] = (fresh, DateTimeOffset.UtcNow.AddMinutes(20), "yt-dlp", videoId, dashEdts);
+                        targetDiskPath = localPath;
+                    }
                 }
             }
         }
-        if (!ok && !ct.IsCancellationRequested && !string.IsNullOrWhiteSpace(videoId))
+        if (!ok && !ct.IsCancellationRequested && !string.IsNullOrWhiteSpace(videoId) && engine != "Preview")
         {
             ok = await TryDownloadViaYoutubeExplodeAsync(videoId, localPath, ct);
+            if (ok) targetDiskPath = localPath;
         }
         if (ok)
         {
             PruneCache();
-            return new ResolvedAudio(new Uri(localPath), "Cached", videoId, IsLocalFile: true);
+            return new ResolvedAudio(new Uri(targetDiskPath), engine == "Preview" ? "Preview" : "Cached", videoId, IsLocalFile: true);
         }
         return null;
     }
@@ -709,7 +751,7 @@ public sealed class AudioResolverService
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            req.Headers.Range = new RangeHeaderValue(0, 1023);
+            req.Headers.Range = new RangeHeaderValue(0, 8191);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, timeoutCts.Token);
             if (resp.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
                 return (false, false);
@@ -818,8 +860,8 @@ public sealed class AudioResolverService
     {
         try
         {
-            var files = new DirectoryInfo(CacheDirectory)
-                .GetFiles("*.m4a")
+            var dir = new DirectoryInfo(CacheDirectory);
+            var files = dir.GetFiles("*.m4a").Concat(dir.GetFiles("*.mp3"))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .Skip(MaxCachedFiles)
                 .ToList();
@@ -836,13 +878,50 @@ public sealed class AudioResolverService
         "the", "and", "for", "you", "feat", "official", "audio", "video", "music", "version", "remastered", "edit", "with"
     };
 
-    private static string GetPrimaryArtist(string? artist)
+    private static string RemoveDiacritics(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        string formD = text.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(formD.Length);
+        foreach (char c in formD)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
+                sb.Append(c);
+        }
+        return sb.ToString().Normalize(NormalizationForm.FormC);
+    }
+
+    private static string StripDecorativeSymbols(string? text)
+    {
+        string cleaned = CleanSearchTerm(text);
+        if (string.IsNullOrWhiteSpace(cleaned)) return "";
+        var sb = new StringBuilder(cleaned.Length);
+        foreach (char c in cleaned)
+        {
+            if (char.IsLetterOrDigit(c) || char.IsWhiteSpace(c) || c == '\'' || c == '’' || c == '-')
+                sb.Append(c);
+            else
+                sb.Append(' ');
+        }
+        return Regex.Replace(sb.ToString().Trim(), @"\s+", " ");
+    }
+
+    private static List<string> GetAllArtists(string? artist)
     {
         string cleaned = CleanSearchTerm(artist);
-        if (string.IsNullOrWhiteSpace(cleaned)) return "";
+        if (string.IsNullOrWhiteSpace(cleaned)) return new List<string>();
         string[] seps = { ",", ";", " feat. ", " ft. ", " feat ", " ft ", " & ", " x " };
-        string[] parts = cleaned.Split(seps, StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length > 0 ? parts[0].Trim() : cleaned;
+        return cleaned.Split(seps, StringSplitOptions.RemoveEmptyEntries)
+            .Select(a => a.Trim())
+            .Where(a => !string.IsNullOrWhiteSpace(a))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static string GetPrimaryArtist(string? artist)
+    {
+        var all = GetAllArtists(artist);
+        return all.Count > 0 ? all[0] : CleanSearchTerm(artist);
     }
 
     private static string StripTitleNoise(string? title)
@@ -860,8 +939,9 @@ public sealed class AudioResolverService
     private static string NormalizeMatchText(string? s)
     {
         if (string.IsNullOrWhiteSpace(s)) return "";
-        var sb = new System.Text.StringBuilder(s.Length);
-        foreach (char c in s.ToLowerInvariant())
+        string folded = RemoveDiacritics(s).ToLowerInvariant();
+        var sb = new StringBuilder(folded.Length);
+        foreach (char c in folded)
         {
             if (char.IsLetterOrDigit(c) || c == ' ') sb.Append(c);
             else if (c == '\'' || c == '’') { }
@@ -875,9 +955,32 @@ public sealed class AudioResolverService
     {
         string vTitleNorm = NormalizeMatchText(videoTitle);
         string vChanNorm = NormalizeMatchText(channelTitle);
+        if (string.IsNullOrWhiteSpace(vTitleNorm)) return false;
+
         string tTitleNorm = NormalizeMatchText(StripTitleNoise(trackTitle));
-        string pArtistNorm = NormalizeMatchText(GetPrimaryArtist(trackArtist));
-        if (string.IsNullOrWhiteSpace(vTitleNorm) || string.IsNullOrWhiteSpace(tTitleNorm)) return false;
+        string combinedMeta = $"{vTitleNorm} {vChanNorm}";
+        var allArtists = GetAllArtists(trackArtist);
+
+        bool artistOk = false;
+        foreach (string art in allArtists)
+        {
+            string aNorm = NormalizeMatchText(art);
+            if (string.IsNullOrWhiteSpace(aNorm)) continue;
+            var words = aNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 2).ToArray();
+            if (words.Length == 0) words = aNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length > 0 && words.Any(w => combinedMeta.Contains(w, StringComparison.Ordinal)))
+            {
+                artistOk = true;
+                break;
+            }
+        }
+
+        // Handle symbol-only titles (e.g. "♡", "///", "???") using artist + duration match
+        if (string.IsNullOrWhiteSpace(tTitleNorm))
+            return artistOk && (targetSec <= 5 || (videoDurSec > 0 && Math.Abs(videoDurSec - targetSec) <= 8.0));
+
+        string vTitleCompact = vTitleNorm.Replace(" ", "");
+        string tTitleCompact = tTitleNorm.Replace(" ", "");
 
         var titleWords = tTitleNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Where(w => w.Length >= 3 && !MatchStopWords.Contains(w))
@@ -888,14 +991,11 @@ public sealed class AudioResolverService
 
         int titleHits = titleWords.Count(w => vTitleNorm.Contains(w, StringComparison.Ordinal));
         int minTitleHits = Math.Max(1, (titleWords.Length + 1) / 2);
-        bool titleOk = vTitleNorm.Contains(tTitleNorm, StringComparison.Ordinal) || titleHits >= minTitleHits;
+        bool titleOk = vTitleNorm.Contains(tTitleNorm, StringComparison.Ordinal) ||
+                       (tTitleCompact.Length >= 4 && vTitleCompact.Contains(tTitleCompact, StringComparison.Ordinal)) ||
+                       titleHits >= minTitleHits;
         if (!titleOk) return false;
 
-        string combinedMeta = $"{vTitleNorm} {vChanNorm}";
-        var artistWords = pArtistNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(w => w.Length >= 2)
-            .ToArray();
-        bool artistOk = artistWords.Length > 0 && artistWords.Any(w => combinedMeta.Contains(w, StringComparison.Ordinal));
         bool isTopicOrOfficial = vChanNorm.Contains("topic", StringComparison.Ordinal) || vChanNorm.Contains("vevo", StringComparison.Ordinal);
         bool durationClose = targetSec > 10 && videoDurSec > 10 && Math.Abs(videoDurSec - targetSec) <= 8.0;
 
@@ -906,11 +1006,22 @@ public sealed class AudioResolverService
     {
         try
         {
-            string primaryArtist = GetPrimaryArtist(track.Artist);
-            string fullArtist = CleanSearchTerm(track.Artist);
+            var allArtists = GetAllArtists(track.Artist);
+            string primaryRaw = allArtists.Count > 0 ? allArtists[0] : CleanSearchTerm(track.Artist);
+            string primaryArtist = StripDecorativeSymbols(primaryRaw);
+            if (string.IsNullOrWhiteSpace(primaryArtist)) primaryArtist = primaryRaw;
+
             string rawTitle = CleanSearchTerm(track.Title);
-            string cleanTitle = StripTitleNoise(track.Title);
+            string strippedNoiseTitle = StripTitleNoise(track.Title);
+            string cleanTitle = StripDecorativeSymbols(strippedNoiseTitle);
+            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = strippedNoiseTitle;
+
+            string fullArtist = StripDecorativeSymbols(CleanSearchTerm(track.Artist));
+            string cleanFullTitle = StripDecorativeSymbols(rawTitle);
+            if (string.IsNullOrWhiteSpace(cleanFullTitle)) cleanFullTitle = rawTitle;
+
             double targetSec = track.DurationMs / 1000.0;
+            double minDur = (targetSec > 0 && targetSec < 40) ? Math.Max(5, targetSec - 15) : 30;
 
             bool wantRemix = rawTitle.Contains("remix", StringComparison.OrdinalIgnoreCase);
             bool wantLive = rawTitle.Contains("live", StringComparison.OrdinalIgnoreCase);
@@ -924,9 +1035,19 @@ public sealed class AudioResolverService
             {
                 ($"{primaryArtist} {cleanTitle}".Trim(), 6)
             };
-            string q2 = $"{fullArtist} {rawTitle}".Trim();
-            if (!string.Equals(q2, queries[0].Query, StringComparison.OrdinalIgnoreCase))
+            string q2 = $"{fullArtist} {cleanFullTitle}".Trim();
+            if (!string.IsNullOrWhiteSpace(q2) && !queries.Any(x => x.Query.Equals(q2, StringComparison.OrdinalIgnoreCase)))
                 queries.Add((q2, 5));
+            if (allArtists.Count > 1)
+            {
+                string secArtist = StripDecorativeSymbols(allArtists[1]);
+                if (!string.IsNullOrWhiteSpace(secArtist))
+                {
+                    string q3 = $"{secArtist} {cleanTitle}".Trim();
+                    if (!queries.Any(x => x.Query.Equals(q3, StringComparison.OrdinalIgnoreCase)))
+                        queries.Add((q3, 5));
+                }
+            }
 
             var relevant = new List<(string Id, string Title, string Channel, double DurSec)>();
             var seenIds = new HashSet<string>(StringComparer.Ordinal);
@@ -939,7 +1060,7 @@ public sealed class AudioResolverService
                 {
                     scanned++;
                     double dur = v.Duration?.TotalSeconds ?? 0;
-                    if (dur > 0 && (dur < 35 || dur > 900))
+                    if (dur > 0 && (dur < minDur || dur > 900))
                     {
                         if (scanned >= scanLimit) break;
                         continue;
@@ -948,7 +1069,6 @@ public sealed class AudioResolverService
                     if (IsCandidateRelevant(v.Title, chan, track.Title, track.Artist, dur, targetSec) && seenIds.Add(v.Id.Value))
                     {
                         relevant.Add((v.Id.Value, v.Title, chan, dur));
-                        // Fast-path: immediate clean duration + exact/topic match
                         if (relevant.Count == 1 && targetSec > 5 && Math.Abs(dur - targetSec) <= 4.0 &&
                             (wantRemix || !v.Title.Contains("remix", StringComparison.OrdinalIgnoreCase)) &&
                             (wantLive || !v.Title.Contains("live", StringComparison.OrdinalIgnoreCase)) &&
@@ -965,11 +1085,15 @@ public sealed class AudioResolverService
 
             if (relevant.Count == 0 && !ct.IsCancellationRequested)
             {
-                var ytDlpHits = await FindYouTubeCandidatesViaYtDlpAsync(track, $"{primaryArtist} {cleanTitle}".Trim(), targetSec, ct);
-                foreach (var hit in ytDlpHits)
+                foreach (var (query, _) in queries.Take(2))
                 {
-                    if (seenIds.Add(hit.Id))
-                        relevant.Add(hit);
+                    var ytDlpHits = await FindYouTubeCandidatesViaYtDlpAsync(track, query, targetSec, ct);
+                    foreach (var hit in ytDlpHits)
+                    {
+                        if (seenIds.Add(hit.Id))
+                            relevant.Add(hit);
+                    }
+                    if (relevant.Count > 0) break;
                 }
             }
 
@@ -1021,56 +1145,31 @@ public sealed class AudioResolverService
         var hits = new List<(string Id, string Title, string Channel, double DurSec)>();
         if (string.IsNullOrWhiteSpace(query)) return hits;
 
-        Process? proc = null;
         try
         {
-            string exe = FindYtDlpExecutable();
-            var psi = new ProcessStartInfo
-            {
-                FileName = exe,
-                Arguments = $"--flat-playlist --no-warnings --print \"%(id)s\t%(duration)s\t%(title)s\t%(uploader)s\" \"ytsearch5:{EscapeArg(query)}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            string output = await RunYtDlpCaptureStdoutAsync(
+                new[] { "--flat-playlist", "--no-warnings", "--print", "%(id)s\t%(duration)s\t%(title)s\t%(uploader)s", $"ytsearch5:{query}" },
+                TimeSpan.FromSeconds(10), ct);
 
-            proc = Process.Start(psi);
-            if (proc == null) return hits;
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-
-            string output = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            await proc.WaitForExitAsync(timeoutCts.Token);
-
+            double minDur = (targetSec > 0 && targetSec < 40) ? Math.Max(5, targetSec - 15) : 30;
             foreach (string line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 string[] parts = line.Split('\t');
                 if (parts.Length < 4) continue;
                 string id = parts[0].Trim();
-                double.TryParse(parts[1], System.Globalization.CultureInfo.InvariantCulture, out double dur);
+                double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double dur);
                 string title = parts[2].Trim();
                 string uploader = parts[3].Trim();
                 if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(title)) continue;
-                if (dur > 0 && (dur < 35 || dur > 900)) continue;
+                if (dur > 0 && (dur < minDur || dur > 900)) continue;
 
                 if (IsCandidateRelevant(title, uploader, track.Title, track.Artist, dur, targetSec))
                     hits.Add((id, title, uploader, dur));
             }
         }
-        catch (OperationCanceledException)
-        {
-            try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-        }
         catch (Exception ex)
         {
-            try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
             AppLogger.Log("AudioResolver.YtDlpSearchMatch", ex);
-        }
-        finally
-        {
-            proc?.Dispose();
         }
         return hits;
     }
@@ -1183,50 +1282,51 @@ public sealed class AudioResolverService
         }
     }
 
-    private static async Task<Uri?> TryResolveViaYtDlpAsync(string target, CancellationToken ct, bool isSoundCloud = false)
+    private static ProcessStartInfo ConfigureYtDlpProcessStartInfo(IEnumerable<string> args)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = FindYtDlpExecutable(),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        psi.Environment["PYTHONUTF8"] = "1";
+        psi.Environment["PYTHONIOENCODING"] = "utf-8";
+        foreach (string a in args) psi.ArgumentList.Add(a);
+        return psi;
+    }
+
+    private static async Task<string> RunYtDlpCaptureStdoutAsync(IEnumerable<string> args, TimeSpan timeout, CancellationToken ct)
     {
         Process? proc = null;
         try
         {
-            string exe = FindYtDlpExecutable();
-            string formatSpec = isSoundCloud
-                ? "bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http][protocol!*=m3u8]"
-                : "bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[acodec^=mp4a][protocol^=http][protocol!*=m3u8]/18/best[ext=mp4][protocol^=http][protocol!*=m3u8]";
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = exe,
-                Arguments = $"--no-playlist --no-warnings -f \"{formatSpec}\" -g \"{EscapeArg(target)}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            proc = Process.Start(psi);
-            if (proc == null) return null;
+            proc = Process.Start(ConfigureYtDlpProcessStartInfo(args));
+            if (proc == null) return "";
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
+            timeoutCts.CancelAfter(timeout);
 
-            string output = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await Task.WhenAll(outTask, errTask);
             await proc.WaitForExitAsync(timeoutCts.Token);
-
-            string? url = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault(l => l.StartsWith("http", StringComparison.OrdinalIgnoreCase));
-
-            return !string.IsNullOrWhiteSpace(url) ? new Uri(url.Trim()) : null;
+            return outTask.Result;
         }
         catch (OperationCanceledException)
         {
             try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            return null;
+            return "";
         }
         catch (Exception ex)
         {
             try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            AppLogger.Log("AudioResolver.YtDlpFallback", ex);
-            return null;
+            AppLogger.Log("AudioResolver.YtDlpExec", ex);
+            return "";
         }
         finally
         {
@@ -1234,63 +1334,137 @@ public sealed class AudioResolverService
         }
     }
 
-    private async Task<Uri?> TryResolveSoundCloudMatchedAsync(TrackItem track, CancellationToken ct)
+    private static async Task<Uri?> TryResolveViaYtDlpAsync(string target, CancellationToken ct, bool isSoundCloud = false)
     {
-        Process? proc = null;
         try
         {
-            string primaryArtist = GetPrimaryArtist(track.Artist);
-            string cleanTitle = StripTitleNoise(track.Title);
-            string query = $"scsearch3:{primaryArtist} {cleanTitle}".Trim();
+            string formatSpec = isSoundCloud
+                ? "bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http][protocol!*=m3u8]"
+                : "bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[acodec^=mp4a][protocol^=http][protocol!*=m3u8]/18/best[ext=mp4][protocol^=http][protocol!*=m3u8]";
 
-            string exe = FindYtDlpExecutable();
-            var psi = new ProcessStartInfo
-            {
-                FileName = exe,
-                Arguments = $"--no-playlist --no-warnings -f \"bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http][protocol!*=m3u8]\" --print \"%(title)s\t%(uploader)s\t%(duration)s\t%(url)s\" \"{EscapeArg(query)}\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            string output = await RunYtDlpCaptureStdoutAsync(
+                new[] { "--no-playlist", "--no-warnings", "-f", formatSpec, "-g", target },
+                TimeSpan.FromSeconds(12), ct);
 
-            proc = Process.Start(psi);
-            if (proc == null) return null;
+            string? url = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault(l => l.StartsWith("http", StringComparison.OrdinalIgnoreCase));
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
-
-            string output = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            await proc.WaitForExitAsync(timeoutCts.Token);
-
-            double targetSec = track.DurationMs / 1000.0;
-            foreach (string line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                string[] parts = line.Split('\t');
-                if (parts.Length < 4) continue;
-                string scTitle = parts[0];
-                string scUploader = parts[1];
-                double.TryParse(parts[2], System.Globalization.CultureInfo.InvariantCulture, out double scDur);
-                string scUrl = parts[3].Trim();
-                if (!scUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) continue;
-
-                if (IsCandidateRelevant(scTitle, scUploader, track.Title, track.Artist, scDur, targetSec))
-                    return new Uri(scUrl);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            return !string.IsNullOrWhiteSpace(url) ? new Uri(url.Trim()) : null;
         }
         catch (Exception ex)
         {
-            try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            AppLogger.Log("AudioResolver.YtDlpFallback", ex);
+            return null;
+        }
+    }
+
+    private static async Task<bool> TryDownloadViaYtDlpToFileAsync(string webpageUrl, string finalPath, CancellationToken ct)
+    {
+        string partPath = $"{finalPath}.{Guid.NewGuid():N}.part";
+        try
+        {
+            await RunYtDlpCaptureStdoutAsync(
+                new[] { "--no-playlist", "--no-warnings", "-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio", "-o", partPath, webpageUrl },
+                TimeSpan.FromSeconds(25), ct);
+
+            if (!IsValidMediaFoundationAudioFile(partPath))
+            {
+                try { File.Delete(partPath); } catch { }
+                return false;
+            }
+            PatchDashEditListInPlace(partPath);
+            File.Move(partPath, finalPath, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            return false;
+        }
+    }
+
+    private async Task<(Uri? StreamUri, bool DownloadedLocal)> TryResolveOrDownloadSoundCloudMatchedAsync(
+        TrackItem track, string localPath, CancellationToken ct)
+    {
+        try
+        {
+            string primaryArtist = StripDecorativeSymbols(GetPrimaryArtist(track.Artist));
+            if (string.IsNullOrWhiteSpace(primaryArtist)) primaryArtist = GetPrimaryArtist(track.Artist);
+            string cleanTitle = StripDecorativeSymbols(StripTitleNoise(track.Title));
+            if (string.IsNullOrWhiteSpace(cleanTitle)) cleanTitle = StripTitleNoise(track.Title);
+            string query = $"scsearch3:{primaryArtist} {cleanTitle}".Trim();
+
+            // Fast flat-playlist metadata lookup first (works even for HLS-only SoundCloud tracks)
+            string metaOut = await RunYtDlpCaptureStdoutAsync(
+                new[] { "--flat-playlist", "--no-warnings", "--print", "%(webpage_url)s\t%(title)s\t%(uploader)s\t%(duration)s", query },
+                TimeSpan.FromSeconds(10), ct);
+
+            double targetSec = track.DurationMs / 1000.0;
+            string? matchedPageUrl = null;
+            foreach (string line in metaOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] parts = line.Split('\t');
+                if (parts.Length < 4) continue;
+                string pageUrl = parts[0].Trim();
+                string scTitle = parts[1].Trim();
+                string scUploader = parts[2].Trim();
+                double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double scDur);
+                if (!pageUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (IsCandidateRelevant(scTitle, scUploader, track.Title, track.Artist, scDur, targetSec))
+                {
+                    matchedPageUrl = pageUrl;
+                    break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(matchedPageUrl) || ct.IsCancellationRequested)
+                return (null, false);
+
+            var progUri = await TryResolveViaYtDlpAsync(matchedPageUrl, ct, isSoundCloud: true);
+            if (progUri != null)
+                return (progUri, false);
+
+            // SoundCloud HLS-only fallback (e.g. modern SoundCloud Go / AAC HLS tracks)
+            bool dlOk = await TryDownloadViaYtDlpToFileAsync(matchedPageUrl, localPath, ct);
+            if (dlOk)
+                return (new Uri(localPath), true);
+        }
+        catch (Exception ex)
+        {
             AppLogger.Log("AudioResolver.SoundCloudMatch", ex);
         }
-        finally
+        return (null, false);
+    }
+
+    public async Task<Uri?> GetSpotifyEmbedPreviewUrlAsync(TrackItem track, CancellationToken ct = default)
+    {
+        try
         {
-            proc?.Dispose();
+            string spId = "";
+            if (!string.IsNullOrWhiteSpace(track.SpotifyUrl))
+            {
+                var m = Regex.Match(track.SpotifyUrl, @"open\.spotify\.com/(?:embed/|intl-[a-zA-Z0-9-]+/)?track/([A-Za-z0-9]{22})", RegexOptions.IgnoreCase);
+                if (m.Success) spId = m.Groups[1].Value;
+            }
+            if (string.IsNullOrWhiteSpace(spId) &&
+                !string.IsNullOrWhiteSpace(track.Id) &&
+                track.Id.Length == 22 &&
+                !track.Id.Contains(':') &&
+                !track.Id.Contains('_') &&
+                track.Id.All(char.IsLetterOrDigit))
+            {
+                spId = track.Id;
+            }
+            if (string.IsNullOrWhiteSpace(spId)) return null;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(6));
+            string html = await _http.GetStringAsync($"https://open.spotify.com/embed/track/{spId}", timeoutCts.Token);
+            var pm = Regex.Match(html, @"""audioPreview""\s*:\s*\{\s*""url""\s*:\s*""([^""]+)""", RegexOptions.IgnoreCase);
+            if (pm.Success && Uri.TryCreate(pm.Groups[1].Value.Replace("\\u0026", "&"), UriKind.Absolute, out var uri))
+                return uri;
         }
+        catch { }
         return null;
     }
 

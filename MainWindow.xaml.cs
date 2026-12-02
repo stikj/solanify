@@ -91,6 +91,14 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _loginCts;
     private CancellationTokenSource? _suggestCts;
     private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _stageCts;
+    private int _plannedNextIndex = -1;
+    private TrackItem? _stagedTrack;
+    private string _stagedKey = "";
+    private int _stagedQueueIndex = -1;
+    private string _stagedEngine = "Cached";
+    private (BitmapSource? Cover, BitmapSource? Blurred, Color Accent)? _stagedArtwork;
+    private bool _isStagingNext;
     private Forms.NotifyIcon? _trayIcon;
 
     public MainWindow()
@@ -109,6 +117,7 @@ public partial class MainWindow : Window
 
         _player.Volume = (float)_settings.Volume;
         _player.SpeedRatio = _settings.PlaybackSpeed;
+        _player.CrossfadeSeconds = _settings.GaplessEnabled ? _settings.CrossfadeSeconds : 0.0;
         _player.SetEqBands(_settings.EqBands);
         _player.PlaybackEnded += (_, _) => Dispatcher.Invoke(() =>
         {
@@ -120,6 +129,7 @@ public partial class MainWindow : Window
             if (!_isTrackLoading)
                 _ = HandlePlaybackFailedAsync(err);
         });
+        _player.GaplessSwitched += (_, stageKey) => Dispatcher.BeginInvoke(() => OnGaplessTrackSwitched(stageKey));
 
         _suggestTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
         _suggestTimer.Tick += async (_, _) => await PopulateSearchSuggestionsAsync();
@@ -142,6 +152,9 @@ public partial class MainWindow : Window
         PinkWhiteGradientCheck.IsChecked = _settings.PinkWhiteGradient;
         StudioBlurredCoverCheck.IsChecked = _settings.StudioBlurredCoverBg;
         AutoRadioCheck.IsChecked = _settings.AutoRadioEnabled;
+        GaplessCheck.IsChecked = _settings.GaplessEnabled;
+        CrossfadeSlider.Value = _settings.CrossfadeSeconds;
+        UpdateCrossfadeLabel();
         CustomHexBox.Text = _settings.CustomAccentHex;
         if (AppVersionText != null) AppVersionText.Text = $"Solanify v{AutoUpdaterService.CurrentVersion}";
         SyncVisualSlidersToUi();
@@ -546,6 +559,7 @@ public partial class MainWindow : Window
         try { _playCts?.Cancel(); } catch { }
         try { _loginCts?.Cancel(); } catch { }
         try { _suggestCts?.Cancel(); } catch { }
+        ClearStagedNextTrack();
 
         RecordCurrentTrackStats();
         _volSaveTimer.Stop();
@@ -1075,6 +1089,9 @@ public partial class MainWindow : Window
         _playCts = new CancellationTokenSource();
         var ct = _playCts.Token;
 
+        ClearStagedNextTrack();
+        _plannedNextIndex = -1;
+
         _uiTimer.Stop();
         _player.Stop();
         StopSingleVideo();
@@ -1189,25 +1206,34 @@ public partial class MainWindow : Window
             "Saved" => "SAVED",
             "Cached" => "CACHED",
             "Stream" => "STREAM",
+            "SoundCloud" => "SC",
+            "Preview" => "PREVIEW",
             _ => "FAST"
         };
 
         _statsAccumulatedSec = 0;
         _statsActiveStartUtc = DateTimeOffset.UtcNow;
         var actualDur = _player.Duration;
+        if (actualDur.TotalSeconds <= 0.5 && track.DurationMs > 500)
+            actualDur = TimeSpan.FromMilliseconds(track.DurationMs);
         if (SeekSlider != null) { SeekSlider.TotalDuration = actualDur; SeekSlider.Value = 0; }
         if (SingleSeekSlider != null) { SingleSeekSlider.TotalDuration = actualDur; SingleSeekSlider.Value = 0; }
         _uiTimer.Start();
         UpdatePlayPauseGlyph(true);
         UpdateVinylAnimation();
-        SetStatus($"Playing • {track.Title}");
+        SetStatus(resolved.SourceEngine == "Preview"
+            ? $"Playing Spotify Preview (30s) • {track.Title}"
+            : $"Playing • {track.Title}");
         UpdateCacheStatsUi();
         _ = UpdateDiscordPresenceAsync();
 
         if (_viewMode == "Single" && _settings.SingleVideoMode != "Off")
             _ = TryLoadSingleVideoAsync(track, ct);
 
+        _plannedNextIndex = ComputeNextQueueIndex();
         PrefetchUpcomingTracks(2);
+        if (_settings.GaplessEnabled && actualDur.TotalSeconds > 2 && actualDur.TotalSeconds <= 35)
+            _ = StageNextTrackForGaplessAsync();
     }
 
     private void SetLoadingOverlay(bool loading, string? trackTitle = null)
@@ -1349,9 +1375,42 @@ public partial class MainWindow : Window
         });
     }
 
+    private int ComputeNextQueueIndex()
+    {
+        if (_playQueue.Count == 0) return -1;
+        if (_settings.RepeatMode == 2) return _queueIndex;
+        if (_settings.ShuffleEnabled && _playQueue.Count > 1)
+        {
+            int nextIdx = Random.Shared.Next(_playQueue.Count);
+            if (nextIdx == _queueIndex) nextIdx = (nextIdx + 1) % _playQueue.Count;
+            return nextIdx;
+        }
+        int next = _queueIndex + 1;
+        if (next >= _playQueue.Count)
+            return _settings.RepeatMode == 1 ? 0 : -1;
+        return next;
+    }
+
+    private void ClearStagedNextTrack()
+    {
+        try { _stageCts?.Cancel(); } catch { }
+        try { _stageCts?.Dispose(); } catch { }
+        _stageCts = null;
+        _isStagingNext = false;
+        _stagedTrack = null;
+        _stagedKey = "";
+        _stagedQueueIndex = -1;
+        _stagedArtwork = null;
+        _player.ClearQueuedGapless();
+    }
+
     private void PrefetchUpcomingTracks(int count)
     {
-        if (_playQueue.Count <= 1 || _settings.ShuffleEnabled) return;
+        if (_playQueue.Count == 0) return;
+        if (_plannedNextIndex >= 0 && _plannedNextIndex < _playQueue.Count)
+            _resolver.PrefetchInBackground(_playQueue[_plannedNextIndex], _settings.DownloadDirectory);
+
+        if (_playQueue.Count <= 1 || _settings.ShuffleEnabled || _settings.RepeatMode == 2) return;
         for (int i = 1; i <= count; i++)
         {
             int idx = _queueIndex + i;
@@ -1363,6 +1422,201 @@ public partial class MainWindow : Window
             if (idx >= 0 && idx < _playQueue.Count)
                 _resolver.PrefetchInBackground(_playQueue[idx], _settings.DownloadDirectory);
         }
+    }
+
+    private async Task StageNextTrackForGaplessAsync()
+    {
+        if (_isStagingNext || _stagedTrack != null || !_settings.GaplessEnabled || _currentTrack == null)
+            return;
+
+        _isStagingNext = true;
+        _stageCts?.Cancel();
+        _stageCts = new CancellationTokenSource();
+        var ct = _stageCts.Token;
+        string currentId = _currentTrack.Id;
+
+        try
+        {
+            if (_plannedNextIndex < 0)
+            {
+                if (_settings.AutoRadioEnabled && _playQueue.Count > 0)
+                {
+                    var more = await _resolver.SearchRelatedTracksAsync(_currentTrack, 12, ct);
+                    if (ct.IsCancellationRequested || _currentTrack?.Id != currentId) return;
+                    var fresh = more.Where(m => !_playQueue.Any(q => q.Id == m.Id)).ToList();
+                    if (fresh.Count > 0)
+                    {
+                        MarkTrackFlags(fresh);
+                        int startIdx = _playQueue.Count;
+                        _playQueue.AddRange(fresh);
+                        _plannedNextIndex = startIdx;
+                    }
+                }
+                else if (_settings.RepeatMode == 2)
+                {
+                    _plannedNextIndex = _queueIndex;
+                }
+            }
+
+            if (_plannedNextIndex < 0 || _plannedNextIndex >= _playQueue.Count)
+                return;
+
+            var candidateIndices = new List<int> { _plannedNextIndex };
+            if (!_settings.ShuffleEnabled && _settings.RepeatMode != 2)
+            {
+                for (int step = 1; step <= 2; step++)
+                {
+                    int alt = _plannedNextIndex + step;
+                    if (alt >= _playQueue.Count)
+                    {
+                        if (_settings.RepeatMode == 1) alt %= _playQueue.Count;
+                        else break;
+                    }
+                    if (!candidateIndices.Contains(alt)) candidateIndices.Add(alt);
+                }
+            }
+
+            foreach (int idx in candidateIndices)
+            {
+                if (ct.IsCancellationRequested || _currentTrack?.Id != currentId) return;
+                var candidateTrack = _playQueue[idx];
+                var artTask = ThemeColorHelper.LoadArtworkBundleAsync(candidateTrack.ThumbnailUrl);
+                var resolved = await _resolver.ResolveAudioAsync(candidateTrack, ct, forceLocalFile: true, downloadFolder: _settings.DownloadDirectory);
+                if (ct.IsCancellationRequested || _currentTrack?.Id != currentId) return;
+                if (resolved == null) continue;
+
+                if (!string.IsNullOrWhiteSpace(resolved.VideoId))
+                    candidateTrack.YouTubeVideoId = resolved.VideoId;
+
+                var fallbackDur = candidateTrack.DurationMs > 0 ? TimeSpan.FromMilliseconds(candidateTrack.DurationMs) : (TimeSpan?)null;
+                string stageKey = Guid.NewGuid().ToString("N");
+                bool queued = await Task.Run(() => _player.QueueGaplessNext(resolved.StreamUri, stageKey, fallbackDur), ct);
+                if (!queued) continue;
+
+                var art = await artTask;
+                if (ct.IsCancellationRequested || _currentTrack?.Id != currentId)
+                {
+                    _player.ClearQueuedGapless();
+                    return;
+                }
+
+                _stagedTrack = candidateTrack;
+                _stagedKey = stageKey;
+                _stagedQueueIndex = idx;
+                _stagedEngine = resolved.SourceEngine;
+                _stagedArtwork = art;
+                _plannedNextIndex = idx;
+                return;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Log("Gapless.StageNext", ex);
+        }
+        finally
+        {
+            _isStagingNext = false;
+        }
+    }
+
+    private void OnGaplessTrackSwitched(string stageKey)
+    {
+        if (string.IsNullOrEmpty(stageKey) || stageKey != _stagedKey || _stagedTrack == null)
+            return;
+
+        var nextTrack = _stagedTrack;
+        int nextIdx = _stagedQueueIndex;
+        string nextEngine = _stagedEngine;
+        var preloadedArt = _stagedArtwork;
+
+        _stagedTrack = null;
+        _stagedKey = "";
+        _stagedQueueIndex = -1;
+        _stagedArtwork = null;
+        _isStagingNext = false;
+
+        RecordCurrentTrackStats();
+
+        _queueIndex = nextIdx >= 0 ? nextIdx : _queueIndex;
+        if (_currentTrack != null) _currentTrack.IsPlaying = false;
+        _currentTrack = nextTrack;
+        _currentTrack.IsPlaying = true;
+        foreach (var item in _displayedTracks)
+            item.IsPlaying = item.Id == nextTrack.Id;
+
+        _consecutivePlayErrors = 0;
+        _prefetchedNext = false;
+        _isTrackLoading = false;
+        _isSeeking = false;
+        _seekHoldUntilUtc = DateTimeOffset.MinValue;
+        _lastElapsedText = "";
+        _lastTotalText = "";
+        SetLoadingOverlay(false);
+
+        UpdateNowPlayingUi(nextTrack);
+        AudioEngineBadge.Text = nextEngine switch
+        {
+            "Saved" => "SAVED",
+            "Cached" => "CACHED",
+            "Stream" => "STREAM",
+            "SoundCloud" => "SC",
+            "Preview" => "PREVIEW",
+            _ => "CACHED"
+        };
+
+        _statsAccumulatedSec = 0;
+        _statsActiveStartUtc = DateTimeOffset.UtcNow;
+        var actualDur = _player.Duration;
+        if (actualDur.TotalSeconds <= 0.5 && nextTrack.DurationMs > 500)
+            actualDur = TimeSpan.FromMilliseconds(nextTrack.DurationMs);
+
+        if (SeekSlider != null)
+        {
+            SeekSlider.TotalDuration = actualDur;
+            SeekSlider.SetTrackSeed(nextTrack.Id);
+            SeekSlider.Value = 0;
+        }
+        if (SingleSeekSlider != null)
+        {
+            SingleSeekSlider.TotalDuration = actualDur;
+            SingleSeekSlider.SetTrackSeed(nextTrack.Id);
+            SingleSeekSlider.Value = 0;
+        }
+        SyncSliderUiFromPlayer();
+        UpdatePlayPauseGlyph(true);
+        UpdateVinylAnimation();
+        SetStatus(nextEngine == "Preview"
+            ? $"Playing Spotify Preview (30s) • {nextTrack.Title}"
+            : $"Playing • {nextTrack.Title}");
+        UpdateCacheStatsUi();
+
+        if (preloadedArt.HasValue)
+        {
+            var (cover, blurred, accent) = preloadedArt.Value;
+            _currentCoverBmp = cover;
+            _currentBlurredBmp = blurred;
+            _dynamicCoverColor = accent;
+            if (NowPlayingCover != null) NowPlayingCover.Source = cover;
+            if (SingleCoverBrush != null) SingleCoverBrush.ImageSource = cover;
+            if (SingleVinylBrush != null) SingleVinylBrush.ImageSource = cover;
+            if (SingleBlurBgImage != null) SingleBlurBgImage.Source = blurred;
+            ApplyThemeAndGradient();
+        }
+        else
+        {
+            _ = LoadArtworkBundleAndApplyAsync(nextTrack.ThumbnailUrl, nextTrack.Id);
+        }
+
+        StopSingleVideo();
+        if (_viewMode == "Single" && _settings.SingleVideoMode != "Off")
+            _ = TryLoadSingleVideoAsync(nextTrack, _playCts?.Token ?? CancellationToken.None);
+
+        _ = UpdateDiscordPresenceAsync();
+        _plannedNextIndex = ComputeNextQueueIndex();
+        PrefetchUpcomingTracks(2);
+        if (_settings.GaplessEnabled && actualDur.TotalSeconds > 2 && actualDur.TotalSeconds <= 35)
+            _ = StageNextTrackForGaplessAsync();
     }
 
     private void LoadCoverArtAsync(string url, string trackId)
@@ -1400,8 +1654,15 @@ public partial class MainWindow : Window
         int nextIdx;
         if (_settings.ShuffleEnabled && _playQueue.Count > 1)
         {
-            nextIdx = Random.Shared.Next(_playQueue.Count);
-            if (nextIdx == _queueIndex) nextIdx = (nextIdx + 1) % _playQueue.Count;
+            if (_plannedNextIndex >= 0 && _plannedNextIndex < _playQueue.Count && _plannedNextIndex != _queueIndex)
+            {
+                nextIdx = _plannedNextIndex;
+            }
+            else
+            {
+                nextIdx = Random.Shared.Next(_playQueue.Count);
+                if (nextIdx == _queueIndex) nextIdx = (nextIdx + 1) % _playQueue.Count;
+            }
         }
         else
         {
@@ -1663,10 +1924,16 @@ public partial class MainWindow : Window
                 if (tot != _lastTotalText) { TotalTimeText.Text = tot; _lastTotalText = tot; }
             }
 
-            if (!_prefetchedNext && (dur - pos).TotalSeconds <= 22 && _playQueue.Count > 1 && !_settings.ShuffleEnabled)
+            if (!_prefetchedNext && (dur - pos).TotalSeconds <= 22)
             {
                 _prefetchedNext = true;
                 PrefetchUpcomingTracks(2);
+            }
+
+            if (_settings.GaplessEnabled && !_isStagingNext && _stagedTrack == null &&
+                (dur - pos).TotalSeconds <= Math.Max(22.0, _settings.CrossfadeSeconds + 15.0))
+            {
+                _ = StageNextTrackForGaplessAsync();
             }
         }
     }
@@ -2919,6 +3186,9 @@ public partial class MainWindow : Window
         _settings.ShuffleEnabled = !_settings.ShuffleEnabled;
         _settings.Save();
         UpdateShuffleRepeatUi();
+        ClearStagedNextTrack();
+        _plannedNextIndex = ComputeNextQueueIndex();
+        PrefetchUpcomingTracks(2);
     }
 
     private void RepeatBtn_Click(object sender, RoutedEventArgs e)
@@ -2926,6 +3196,41 @@ public partial class MainWindow : Window
         _settings.RepeatMode = (_settings.RepeatMode + 1) % 3;
         _settings.Save();
         UpdateShuffleRepeatUi();
+        ClearStagedNextTrack();
+        _plannedNextIndex = ComputeNextQueueIndex();
+        PrefetchUpcomingTracks(2);
+    }
+
+    private void GaplessSettings_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || _syncingUi) return;
+        _settings.GaplessEnabled = GaplessCheck.IsChecked == true;
+        _player.CrossfadeSeconds = _settings.GaplessEnabled ? _settings.CrossfadeSeconds : 0.0;
+        UpdateCrossfadeLabel();
+        _settings.Save();
+        if (!_settings.GaplessEnabled)
+            ClearStagedNextTrack();
+    }
+
+    private void CrossfadeSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!IsLoaded || _syncingUi) return;
+        _settings.CrossfadeSeconds = Math.Clamp(Math.Round(e.NewValue * 2.0) / 2.0, 0.0, 6.0);
+        _player.CrossfadeSeconds = _settings.GaplessEnabled ? _settings.CrossfadeSeconds : 0.0;
+        UpdateCrossfadeLabel();
+        _volSaveTimer.Stop();
+        _volSaveTimer.Start();
+    }
+
+    private void UpdateCrossfadeLabel()
+    {
+        if (CrossfadeValueText == null) return;
+        if (!_settings.GaplessEnabled)
+            CrossfadeValueText.Text = "Off";
+        else if (_settings.CrossfadeSeconds < 0.25)
+            CrossfadeValueText.Text = "0s (Gapless)";
+        else
+            CrossfadeValueText.Text = $"{_settings.CrossfadeSeconds:0.0}s";
     }
 
     private void MuteBtn_Click(object sender, RoutedEventArgs e)

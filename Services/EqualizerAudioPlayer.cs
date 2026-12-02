@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NAudio.Dsp;
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 
 namespace SpotLite.Services;
 
@@ -29,6 +30,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
     private TimeSpan _cachedDuration = TimeSpan.Zero;
     private float _volume = 0.80f;
     private double _speed = 1.0;
+    private double _crossfadeSeconds = 3.0;
     private readonly float[] _gainsDb = new float[5];
     private bool _manualStop;
     private bool _isPlaying;
@@ -59,6 +61,19 @@ public sealed class EqualizerAudioPlayer : IDisposable
             lock (_lock)
             {
                 if (_dspProvider != null) _dspProvider.Speed = _speed;
+            }
+        }
+    }
+
+    public double CrossfadeSeconds
+    {
+        get => _crossfadeSeconds;
+        set
+        {
+            _crossfadeSeconds = Math.Clamp(value, 0.0, 6.0);
+            lock (_lock)
+            {
+                if (_dspProvider != null) _dspProvider.CrossfadeSeconds = _crossfadeSeconds;
             }
         }
     }
@@ -131,6 +146,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
             if (mySeq >= 0 && Interlocked.Read(ref _seekSeq) != mySeq) return;
             try
             {
+                dsp?.AbortCrossfade();
                 var total = reader.TotalTime;
                 var maxSeek = total > TimeSpan.FromSeconds(1) ? total - TimeSpan.FromMilliseconds(250) : total;
                 var clamped = value < TimeSpan.Zero ? TimeSpan.Zero
@@ -166,6 +182,39 @@ public sealed class EqualizerAudioPlayer : IDisposable
         _ => new float[] { 0f, 0f, 0f, 0f, 0f }
     };
 
+    private const int CanonicalSampleRate = 44100;
+    private const int CanonicalChannels = 2;
+
+    private static bool TryCreateCanonicalSampleProvider(
+        MediaFoundationReader reader,
+        out ISampleProvider canonical)
+    {
+        canonical = null!;
+        try
+        {
+            ISampleProvider sp = reader.ToSampleProvider();
+            if (sp.WaveFormat.Channels == 1)
+                sp = new MonoToStereoSampleProvider(sp);
+            else if (sp.WaveFormat.Channels != CanonicalChannels)
+                return false;
+
+            if (sp.WaveFormat.SampleRate != CanonicalSampleRate)
+                sp = new WdlResamplingSampleProvider(sp, CanonicalSampleRate);
+
+            // Guard against silent 0-byte Windows MF streams (e.g. unpatched DASH)
+            float[] probe = new float[128];
+            int probed = sp.Read(probe, 0, probe.Length);
+            if (probed <= 0) return false;
+
+            canonical = sp;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool OpenAndPlay(Uri source, TimeSpan? startPosition = null, CancellationToken ct = default, TimeSpan? fallbackDuration = null)
     {
         long mySession = Interlocked.Increment(ref _playSessionId);
@@ -185,11 +234,16 @@ public sealed class EqualizerAudioPlayer : IDisposable
                 return false;
             }
 
-            if (startPosition.HasValue && startPosition.Value > TimeSpan.Zero && reader.TotalTime > TimeSpan.Zero)
+            TimeSpan totalDur = TimeSpan.Zero;
+            try { totalDur = reader.TotalTime; } catch { }
+            if (totalDur <= TimeSpan.FromSeconds(0.5) && fallbackDuration.HasValue && fallbackDuration.Value > TimeSpan.FromSeconds(0.5))
+                totalDur = fallbackDuration.Value;
+
+            if (startPosition.HasValue && startPosition.Value > TimeSpan.Zero && totalDur > TimeSpan.Zero)
             {
                 try
                 {
-                    var clamped = startPosition.Value < reader.TotalTime - TimeSpan.FromSeconds(1)
+                    var clamped = startPosition.Value < totalDur - TimeSpan.FromSeconds(1)
                         ? startPosition.Value
                         : TimeSpan.Zero;
                     if (clamped > TimeSpan.Zero) reader.CurrentTime = clamped;
@@ -197,26 +251,22 @@ public sealed class EqualizerAudioPlayer : IDisposable
                 catch { }
             }
 
-            var sampleProvider = reader.ToSampleProvider();
-            float[] probe = new float[128];
-            int probed = sampleProvider.Read(probe, 0, probe.Length);
-            if (probed <= 0)
+            if (!TryCreateCanonicalSampleProvider(reader, out var canonicalSp))
             {
                 try { reader.Dispose(); } catch { }
                 return false;
             }
-            var dsp = new EqSpeedSampleProvider(reader, sampleProvider, BandFreqs, BandQs, _readerIoLock, OnGaplessDeckPromoted)
+
+            var initialDeck = new DeckState(reader, canonicalSp, "", totalDur);
+            var dsp = new EqSpeedSampleProvider(initialDeck, BandFreqs, BandQs, _readerIoLock, OnGaplessDeckPromoted)
             {
                 Volume = _volume,
-                Speed = _speed
+                Speed = _speed,
+                CrossfadeSeconds = _crossfadeSeconds
             };
             if (startPosition.HasValue && startPosition.Value > TimeSpan.Zero)
                 dsp.SetPositionSeconds(startPosition.Value.TotalSeconds);
             dsp.UpdateFilters(_gainsDb);
-            TimeSpan totalDur = TimeSpan.Zero;
-            try { totalDur = reader.TotalTime; } catch { }
-            if (totalDur <= TimeSpan.FromSeconds(0.5) && fallbackDuration.HasValue && fallbackDuration.Value > TimeSpan.FromSeconds(0.5))
-                totalDur = fallbackDuration.Value;
 
             output = new WaveOutEvent { DesiredLatency = 75 };
             output.Init(dsp);
@@ -294,25 +344,35 @@ public sealed class EqualizerAudioPlayer : IDisposable
         }
     }
 
-    private void OnGaplessDeckPromoted(MediaFoundationReader newReader, string trackKey)
+    private void OnGaplessDeckPromoted(DeckState newDeck)
     {
         lock (_lock)
         {
-            _reader = newReader;
-            try { _cachedDuration = newReader.TotalTime; } catch { _cachedDuration = TimeSpan.Zero; }
-            _dspProvider?.SetPositionSeconds(0);
+            _reader = newDeck.Reader;
+            _cachedDuration = newDeck.Duration;
         }
-        Task.Run(() => GaplessSwitched?.Invoke(this, trackKey));
+        Task.Run(() => GaplessSwitched?.Invoke(this, newDeck.TrackKey));
     }
 
-    public bool QueueGaplessNext(Uri nextSource, string trackKey)
+    public bool QueueGaplessNext(Uri nextSource, string trackKey, TimeSpan? fallbackDuration = null)
     {
         MediaFoundationReader? nextReader = null;
         try
         {
             string uriOrPath = nextSource.IsFile ? nextSource.LocalPath : nextSource.AbsoluteUri;
             nextReader = new MediaFoundationReader(uriOrPath);
-            var nextSp = nextReader.ToSampleProvider();
+            TimeSpan totalDur = TimeSpan.Zero;
+            try { totalDur = nextReader.TotalTime; } catch { }
+            if (totalDur <= TimeSpan.FromSeconds(0.5) && fallbackDuration.HasValue && fallbackDuration.Value > TimeSpan.FromSeconds(0.5))
+                totalDur = fallbackDuration.Value;
+
+            if (!TryCreateCanonicalSampleProvider(nextReader, out var nextCanonicalSp))
+            {
+                nextReader.Dispose();
+                return false;
+            }
+
+            var nextDeck = new DeckState(nextReader, nextCanonicalSp, trackKey, totalDur);
             lock (_lock)
             {
                 if (_output == null || _dspProvider == null || _output.PlaybackState != PlaybackState.Playing)
@@ -320,12 +380,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
                     nextReader.Dispose();
                     return false;
                 }
-                if (!WaveFormatMatches(_dspProvider.WaveFormat, nextSp.WaveFormat))
-                {
-                    nextReader.Dispose();
-                    return false;
-                }
-                _dspProvider.SetGaplessNext(nextReader, nextSp, trackKey);
+                _dspProvider.SetGaplessNext(nextDeck);
                 return true;
             }
         }
@@ -340,9 +395,6 @@ public sealed class EqualizerAudioPlayer : IDisposable
     {
         lock (_lock) { _dspProvider?.ClearGaplessNext(); }
     }
-
-    private static bool WaveFormatMatches(WaveFormat a, WaveFormat b) =>
-        a.SampleRate == b.SampleRate && a.Channels == b.Channels && a.Encoding == b.Encoding;
 
     public bool TryResume()
     {
@@ -449,34 +501,39 @@ public sealed class EqualizerAudioPlayer : IDisposable
 
     public void Dispose() => StopAndDisposeStreams();
 
+    private sealed record DeckState(MediaFoundationReader Reader, ISampleProvider Source, string TrackKey, TimeSpan Duration);
+
     private sealed class EqSpeedSampleProvider : ISampleProvider
     {
-        private MediaFoundationReader _activeReader;
-        private ISampleProvider _source;
-        private readonly int _channels;
-        private readonly int _sampleRate;
+        private DeckState _activeDeck;
+        private DeckState? _queuedDeck;
+        private DeckState? _fadingOutDeck;
+
+        private readonly int _channels = CanonicalChannels;
+        private readonly int _sampleRate = CanonicalSampleRate;
+        private readonly WaveFormat _waveFormat = WaveFormat.CreateIeeeFloatWaveFormat(CanonicalSampleRate, CanonicalChannels);
         private readonly float[] _freqs;
         private readonly float[] _qs;
         private readonly BiQuadFilter[,] _filters;
         private readonly object _filterLock = new();
         private readonly object _deckLock = new();
         private readonly object _ioLock;
-        private readonly Action<MediaFoundationReader, string> _onGaplessPromoted;
-
-        private MediaFoundationReader? _gaplessReader;
-        private ISampleProvider? _gaplessSource;
-        private string _gaplessKey = "";
+        private readonly Action<DeckState> _onGaplessPromoted;
 
         private float[] _srcBuf = new float[4096];
+        private float[] _xfadeBuf = new float[4096];
         private double _fracPos;
         private readonly int _fadeSamplesTotal;
         private int _fadeSamplesDone;
+        private long _xfadeTotal;
+        private long _xfadeDone;
         private long _positionTicks;
         private volatile float _liveLevel;
 
         public float Volume { get; set; } = 0.80f;
         public double Speed { get; set; } = 1.0;
-        public WaveFormat WaveFormat => _source.WaveFormat;
+        public double CrossfadeSeconds { get; set; } = 3.0;
+        public WaveFormat WaveFormat => _waveFormat;
         public TimeSpan CurrentPosition => TimeSpan.FromTicks(Interlocked.Read(ref _positionTicks));
         public float LiveLevel => _liveLevel;
 
@@ -493,19 +550,15 @@ public sealed class EqualizerAudioPlayer : IDisposable
         }
 
         public EqSpeedSampleProvider(
-            MediaFoundationReader initialReader,
-            ISampleProvider source,
+            DeckState initialDeck,
             float[] freqs,
             float[] qs,
             object ioLock,
-            Action<MediaFoundationReader, string> onGaplessPromoted)
+            Action<DeckState> onGaplessPromoted)
         {
-            _activeReader = initialReader;
-            _source = source;
+            _activeDeck = initialDeck;
             _ioLock = ioLock;
             _onGaplessPromoted = onGaplessPromoted;
-            _channels = source.WaveFormat.Channels;
-            _sampleRate = source.WaveFormat.SampleRate;
             _fadeSamplesTotal = Math.Max(1, (int)(_sampleRate * _channels * 0.14));
             _freqs = freqs;
             _qs = qs;
@@ -513,44 +566,54 @@ public sealed class EqualizerAudioPlayer : IDisposable
             UpdateFilters(new float[freqs.Length]);
         }
 
-        public void SetGaplessNext(MediaFoundationReader reader, ISampleProvider sp, string trackKey)
+        public void SetGaplessNext(DeckState nextDeck)
         {
-            MediaFoundationReader? oldQueued;
+            DeckState? oldQueued;
             lock (_deckLock)
             {
-                oldQueued = _gaplessReader;
-                _gaplessReader = reader;
-                _gaplessSource = sp;
-                _gaplessKey = trackKey;
+                oldQueued = _queuedDeck;
+                _queuedDeck = nextDeck;
             }
-            if (oldQueued != null && !ReferenceEquals(oldQueued, reader))
-                Task.Run(() => { try { oldQueued.Dispose(); } catch { } });
+            if (oldQueued != null && !ReferenceEquals(oldQueued.Reader, nextDeck.Reader))
+                Task.Run(() => { try { oldQueued.Reader.Dispose(); } catch { } });
         }
 
         public void ClearGaplessNext()
         {
-            MediaFoundationReader? oldQueued;
+            DeckState? oldQueued;
             lock (_deckLock)
             {
-                oldQueued = _gaplessReader;
-                _gaplessReader = null;
-                _gaplessSource = null;
-                _gaplessKey = "";
+                oldQueued = _queuedDeck;
+                _queuedDeck = null;
             }
             if (oldQueued != null)
-                Task.Run(() => { try { oldQueued.Dispose(); } catch { } });
+                Task.Run(() => { try { oldQueued.Reader.Dispose(); } catch { } });
+        }
+
+        public void AbortCrossfade()
+        {
+            DeckState? fading;
+            lock (_deckLock)
+            {
+                fading = _fadingOutDeck;
+                _fadingOutDeck = null;
+            }
+            if (fading != null)
+                Task.Run(() => { try { fading.Reader.Dispose(); } catch { } });
         }
 
         public void DisposeAuxReaders(MediaFoundationReader? alreadyDisposing)
         {
-            MediaFoundationReader? r1, r2;
+            DeckState? q, f, a;
             lock (_deckLock)
             {
-                r1 = _gaplessReader; _gaplessReader = null; _gaplessSource = null;
-                r2 = _activeReader;
+                q = _queuedDeck; _queuedDeck = null;
+                f = _fadingOutDeck; _fadingOutDeck = null;
+                a = _activeDeck;
             }
-            if (r1 != null && !ReferenceEquals(r1, alreadyDisposing)) { try { r1.Dispose(); } catch { } }
-            if (r2 != null && !ReferenceEquals(r2, alreadyDisposing)) { try { r2.Dispose(); } catch { } }
+            if (q != null && !ReferenceEquals(q.Reader, alreadyDisposing)) { try { q.Reader.Dispose(); } catch { } }
+            if (f != null && !ReferenceEquals(f.Reader, alreadyDisposing)) { try { f.Reader.Dispose(); } catch { } }
+            if (a != null && !ReferenceEquals(a.Reader, alreadyDisposing)) { try { a.Reader.Dispose(); } catch { } }
         }
 
         public void UpdateFilters(float[] gainsDb)
@@ -568,47 +631,132 @@ public sealed class EqualizerAudioPlayer : IDisposable
             }
         }
 
-        private int ReadSourceWithGapless(ISampleProvider active, float[] dst, int offset, int count)
+        private int ReadSourceWithGapless(float[] dst, int offset, int count, out int newTrackSamples)
         {
+            DeckState curActive;
+            DeckState? curFading = null;
+            DeckState? xfadePromoted = null;
+
+            double xfadeSec = CrossfadeSeconds;
+            lock (_deckLock)
+            {
+                if (_queuedDeck != null && _fadingOutDeck == null && xfadeSec >= 0.25 &&
+                    _activeDeck.Duration.TotalSeconds > xfadeSec + 4.0)
+                {
+                    double posSec = Interlocked.Read(ref _positionTicks) / (double)TimeSpan.TicksPerSecond;
+                    double remSec = _activeDeck.Duration.TotalSeconds - posSec;
+                    if (remSec <= xfadeSec)
+                    {
+                        _fadingOutDeck = _activeDeck;
+                        _activeDeck = _queuedDeck;
+                        _queuedDeck = null;
+                        xfadePromoted = _activeDeck;
+                        _xfadeTotal = Math.Max(1, (long)(xfadeSec * _sampleRate * _channels));
+                        _xfadeDone = 0;
+                        _fadeSamplesDone = _fadeSamplesTotal;
+                        Interlocked.Exchange(ref _positionTicks, 0);
+                    }
+                }
+                curActive = _activeDeck;
+                curFading = _fadingOutDeck;
+            }
+
+            if (xfadePromoted != null)
+            {
+                var captured = xfadePromoted;
+                Task.Run(() => _onGaplessPromoted(captured));
+            }
+
             int n;
             lock (_ioLock)
             {
-                try { n = active.Read(dst, offset, count); }
+                try { n = curActive.Source.Read(dst, offset, count); }
                 catch (Exception ex)
                 {
                     AppLogger.Log("AudioPlayer.Read", ex);
                     n = 0;
                 }
             }
+
+            if (curFading != null)
+            {
+                if (n > 0)
+                {
+                    if (_xfadeBuf.Length < n) _xfadeBuf = new float[n];
+                    int oldN = 0;
+                    lock (_ioLock)
+                    {
+                        try { oldN = curFading.Source.Read(_xfadeBuf, 0, n); }
+                        catch { oldN = 0; }
+                    }
+
+                    long totalX = Math.Max(1, _xfadeTotal);
+                    for (int i = 0; i < n; i++)
+                    {
+                        float t = Math.Clamp(_xfadeDone / (float)totalX, 0f, 1f);
+                        float oldGain = MathF.Cos(t * (MathF.PI * 0.5f));
+                        float newGain = MathF.Sin(t * (MathF.PI * 0.5f));
+                        float oldSample = i < oldN ? _xfadeBuf[i] : 0f;
+                        dst[offset + i] = oldSample * oldGain + dst[offset + i] * newGain;
+                        _xfadeDone++;
+                    }
+
+                    if (_xfadeDone >= totalX || oldN < n)
+                    {
+                        DeckState? finishedFading;
+                        lock (_deckLock)
+                        {
+                            finishedFading = _fadingOutDeck;
+                            if (ReferenceEquals(finishedFading, curFading))
+                                _fadingOutDeck = null;
+                            else
+                                finishedFading = null;
+                        }
+                        if (finishedFading != null)
+                            Task.Run(() => { try { finishedFading.Reader.Dispose(); } catch { } });
+                    }
+                }
+                newTrackSamples = n;
+                return n;
+            }
+
+            newTrackSamples = n;
             if (n < count)
             {
-                MediaFoundationReader? oldReader = null;
-                MediaFoundationReader? promotedReader = null;
-                ISampleProvider? promotedSource = null;
-                string promotedKey = "";
+                DeckState? oldDeck = null;
+                DeckState? promotedDeck = null;
 
                 lock (_deckLock)
                 {
-                    if (_gaplessSource != null && _gaplessReader != null && ReferenceEquals(active, _source))
+                    if (_queuedDeck != null && ReferenceEquals(curActive, _activeDeck))
                     {
-                        oldReader = _activeReader;
-                        _activeReader = _gaplessReader;
-                        _source = _gaplessSource;
-                        promotedReader = _gaplessReader;
-                        promotedSource = _gaplessSource;
-                        promotedKey = _gaplessKey;
-                        _gaplessReader = null;
-                        _gaplessSource = null;
-                        _gaplessKey = "";
+                        oldDeck = _activeDeck;
+                        _activeDeck = _queuedDeck;
+                        _queuedDeck = null;
+                        promotedDeck = _activeDeck;
+                        _fadeSamplesDone = _fadeSamplesTotal;
+                        Interlocked.Exchange(ref _positionTicks, 0);
                     }
                 }
 
-                if (promotedSource != null && promotedReader != null)
+                if (promotedDeck != null)
                 {
-                    if (oldReader != null) Task.Run(() => { try { oldReader.Dispose(); } catch { } });
-                    _onGaplessPromoted(promotedReader, promotedKey);
+                    if (oldDeck != null) Task.Run(() => { try { oldDeck.Reader.Dispose(); } catch { } });
+                    var captured = promotedDeck;
+                    Task.Run(() => _onGaplessPromoted(captured));
+
                     int rem = count - n;
-                    if (rem > 0) n += promotedSource.Read(dst, offset + n, rem);
+                    int read2 = 0;
+                    if (rem > 0)
+                    {
+                        lock (_ioLock)
+                        {
+                            try { read2 = promotedDeck.Source.Read(dst, offset + n, rem); }
+                            catch { read2 = 0; }
+                        }
+                    }
+                    n += read2;
+                    newTrackSamples = read2;
                 }
             }
             return n;
@@ -616,15 +764,13 @@ public sealed class EqualizerAudioPlayer : IDisposable
 
         public int Read(float[] buffer, int offset, int count)
         {
-            ISampleProvider activeSrc;
-            lock (_deckLock) { activeSrc = _source; }
-
             int outSamples;
+            int posAdvanceSamples;
             double spd = Speed;
 
             if (Math.Abs(spd - 1.0) < 0.005)
             {
-                outSamples = ReadSourceWithGapless(activeSrc, buffer, offset, count);
+                outSamples = ReadSourceWithGapless(buffer, offset, count, out posAdvanceSamples);
             }
             else
             {
@@ -633,7 +779,7 @@ public sealed class EqualizerAudioPlayer : IDisposable
                 int srcSamplesNeeded = srcFramesNeeded * _channels;
                 if (_srcBuf.Length < srcSamplesNeeded) _srcBuf = new float[srcSamplesNeeded];
 
-                int read = ReadSourceWithGapless(activeSrc, _srcBuf, 0, srcSamplesNeeded);
+                int read = ReadSourceWithGapless(_srcBuf, 0, srcSamplesNeeded, out int rawNewSamples);
                 int readFrames = read / _channels;
                 if (readFrames <= 1) return 0;
 
@@ -659,11 +805,14 @@ public sealed class EqualizerAudioPlayer : IDisposable
                 }
                 _fracPos = pos - (int)pos;
                 outSamples = producedFrames * _channels;
+                posAdvanceSamples = read > 0 && rawNewSamples < read
+                    ? (int)(outSamples * (rawNewSamples / (double)read))
+                    : outSamples;
             }
 
-            if (outSamples > 0)
+            if (posAdvanceSamples > 0)
             {
-                double sourceFrames = (outSamples / (double)_channels) * spd;
+                double sourceFrames = (posAdvanceSamples / (double)_channels) * spd;
                 long deltaTicks = (long)((sourceFrames / _sampleRate) * TimeSpan.TicksPerSecond);
                 Interlocked.Add(ref _positionTicks, deltaTicks);
             }

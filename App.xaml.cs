@@ -228,6 +228,64 @@ public partial class App : Application
                     Log($"[FAIL] 8. Rank/Indie check failed (rankOk={rankOk}, clearOk={clearOk}, vid={clearRes?.VideoId ?? "null"}, engine={clearRes?.SourceEngine ?? "null"}, dampSafe={dampSafe})");
                     allOk = false;
                 }
+
+                // 9. Unicode/Symbol ('headphones on ♪♪♪') + Joined/Multi-Artist ('##LoveStory<3') matching & decode check
+                var whyhaze = new TrackItem
+                {
+                    Id = "verify_whyhaze_hp",
+                    Title = "headphones on ♪♪♪",
+                    Artist = "whyhaze",
+                    DurationMs = 123000
+                };
+                resolver.InvalidateTrackCache(whyhaze.Id, deleteDiskCache: true);
+                var whRes = await resolver.ResolveAudioAsync(whyhaze, forceLocalFile: true);
+                bool whOk = false;
+                string whDur = "0:00";
+                if (whRes != null && whRes.StreamUri.IsFile && File.Exists(whRes.StreamUri.LocalPath))
+                {
+                    using var wr = new MediaFoundationReader(whRes.StreamUri.LocalPath);
+                    float[] wb = new float[2048];
+                    int wn = wr.ToSampleProvider().Read(wb, 0, wb.Length);
+                    whOk = wn > 0 && wr.TotalTime.TotalSeconds > 30;
+                    whDur = wr.TotalTime.ToString(@"m\:ss");
+                }
+
+                var loveStory = new TrackItem
+                {
+                    Id = "verify_lovestory",
+                    Title = "##LoveStory<3",
+                    Artist = "vin0, whyhaze",
+                    DurationMs = 120000
+                };
+                resolver.InvalidateTrackCache(loveStory.Id, deleteDiskCache: true);
+                var lsRes = await resolver.ResolveAudioAsync(loveStory, forceLocalFile: false);
+
+                if (whOk)
+                {
+                    Log($"[PASS] 9. Symbol track 'headphones on ♪♪♪' (whyhaze) decoded ({whDur}, vid={whRes?.VideoId}, engine={whRes?.SourceEngine}); '##LoveStory<3'={(lsRes == null ? "none" : $"{lsRes.SourceEngine}:{lsRes.VideoId}")}");
+                }
+                else
+                {
+                    Log($"[FAIL] 9. Symbol track 'headphones on ♪♪♪' failed (vid={whRes?.VideoId ?? "null"}, engine={whRes?.SourceEngine ?? "null"})");
+                    allOk = false;
+                }
+
+                // 10. Dual-Deck Crossfade/Gapless canonical staging + Spotify Embed preview fallback check
+                using var player = new EqualizerAudioPlayer { Volume = 0f, CrossfadeSeconds = 3.0 };
+                bool openOk = player.OpenAndPlay(resolved.StreamUri, fallbackDuration: TimeSpan.FromMilliseconds(tr.DurationMs));
+                bool gapOk = clearRes != null && player.QueueGaplessNext(clearRes.StreamUri, "verify_stage_2", TimeSpan.FromSeconds(122));
+                var previewUri = await resolver.GetSpotifyEmbedPreviewUrlAsync(tr);
+                bool previewOk = previewUri != null && previewUri.AbsoluteUri.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+                if (openOk && gapOk && previewOk)
+                {
+                    Log($"[PASS] 10. Dual-Deck Gapless/Crossfade OK (OpenAndPlay=True, QueueGaplessNext=True, Crossfade=3.0s) + Spotify Preview Fallback OK ({previewUri?.Host})");
+                }
+                else
+                {
+                    Log($"[FAIL] 10. Gapless/Preview check failed (openOk={openOk}, gapOk={gapOk}, previewOk={previewOk})");
+                    allOk = false;
+                }
             }
         }
         catch (Exception ex)

@@ -833,7 +833,14 @@
                                             <Button Grid.Column="2" Content="Choose Icon..." Style="{StaticResource GhostPillBtn}" Padding="10,4" Margin="0,0,6,0" Click="ChooseCustomIcon_Click"/>
                                             <Button Grid.Column="3" Content="Reset" Style="{StaticResource FlatActionBtn}" Padding="8,4" Click="ResetCustomIcon_Click"/>
                                         </Grid>
-                                        <CheckBox x:Name="AutoRadioCheck" Content="Auto-Radio: queue similar songs automatically when queue ends" Checked="SettingsChanged_Save" Unchecked="SettingsChanged_Save"/>
+                                        <CheckBox x:Name="AutoRadioCheck" Content="Auto-Radio: queue similar songs automatically when queue ends" Margin="0,0,0,8" Checked="SettingsChanged_Save" Unchecked="SettingsChanged_Save"/>
+                                        <CheckBox x:Name="GaplessCheck" Content="Gapless &amp; Seamless Crossfade between songs" Margin="0,0,0,6" Checked="GaplessSettings_Changed" Unchecked="GaplessSettings_Changed"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="130"/><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/></Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="Crossfade Duration" Foreground="#B0B8C9" FontSize="11.5" VerticalAlignment="Center"/>
+                                            <Slider x:Name="CrossfadeSlider" Grid.Column="1" Style="{StaticResource SpotifySlider}" Minimum="0" Maximum="6" Value="3" TickFrequency="0.5" IsSnapToTickEnabled="True" ValueChanged="CrossfadeSlider_Changed"/>
+                                            <TextBlock x:Name="CrossfadeValueText" Grid.Column="2" Text="3.0s" FontFamily="Consolas" FontSize="11" Foreground="#F4F6FA" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
 
