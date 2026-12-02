@@ -949,12 +949,12 @@ public sealed class SpotifyApiClient
             if (!m.Success) return (title, tracks);
 
             using var doc = JsonDocument.Parse(m.Groups[1].Value);
-            var entity = doc.RootElement
-                .GetProperty("props")
-                .GetProperty("pageProps")
-                .GetProperty("state")
-                .GetProperty("data")
-                .GetProperty("entity");
+            if (!doc.RootElement.TryGetProperty("props", out var props) ||
+                !props.TryGetProperty("pageProps", out var pageProps) ||
+                !pageProps.TryGetProperty("state", out var state) ||
+                !state.TryGetProperty("data", out var data) ||
+                !data.TryGetProperty("entity", out var entity))
+                return (title, tracks);
 
             title = entity.TryGetProperty("name", out var nP) ? (nP.GetString() ?? title) : title;
             string cover = "";
@@ -986,8 +986,8 @@ public sealed class SpotifyApiClient
                 {
                     string uri = item.TryGetProperty("uri", out var uP) ? (uP.GetString() ?? "") : "";
                     string tid = uri.Contains(':') ? uri.Split(':').Last() : Guid.NewGuid().ToString("N")[..12];
-                    string tTitle = item.TryGetProperty("title", out var tt) ? (tt.GetString() ?? "") : "";
-                    string tArtist = item.TryGetProperty("subtitle", out var ts) ? (ts.GetString() ?? "") : "";
+                    string tTitle = (item.TryGetProperty("title", out var tt) ? (tt.GetString() ?? "") : "").Replace('\u00A0', ' ').Trim();
+                    string tArtist = (item.TryGetProperty("subtitle", out var ts) ? (ts.GetString() ?? "") : "").Replace('\u00A0', ' ').Trim();
                     int dur = item.TryGetProperty("duration", out var dP) ? dP.GetInt32() : 0;
                     if (string.IsNullOrWhiteSpace(tTitle)) continue;
 

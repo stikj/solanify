@@ -153,6 +153,36 @@ public partial class App : Application
                     Log($"[FAIL] 6. Search check failed (src={search1.SourceLabel}, t1={search1.Tracks.Count}, p1={search1.Playlists.Count}, t2={search2.Tracks.Count}, plTracks={plTracks.Count})");
                     allOk = false;
                 }
+
+                // 7. Poisoned-cache guard + imported playlist sequential decode check
+                string fakeWebm = Path.Combine(AudioResolverService.CacheDirectory, "_verify_poison.m4a");
+                byte[] webmHdr = new byte[32 * 1024];
+                webmHdr[0] = 0x1A; webmHdr[1] = 0x45; webmHdr[2] = 0xDF; webmHdr[3] = 0xA3;
+                File.WriteAllBytes(fakeWebm, webmHdr);
+                bool rejectedPoison = !AudioResolverService.IsValidMediaFoundationAudioFile(fakeWebm);
+                try { File.Delete(fakeWebm); } catch { }
+
+                bool seqOk = rejectedPoison && plTracks.Count >= 2;
+                if (seqOk)
+                {
+                    var tNext = plTracks[1];
+                    resolver.InvalidateTrackCache(tNext.Id, deleteDiskCache: true);
+                    var nextRes = await resolver.ResolveAudioAsync(tNext, forceLocalFile: true);
+                    if (nextRes != null && nextRes.StreamUri.IsFile && AudioResolverService.IsValidMediaFoundationAudioFile(nextRes.StreamUri.LocalPath))
+                    {
+                        using var r2 = new MediaFoundationReader(nextRes.StreamUri.LocalPath);
+                        float[] b2 = new float[2048];
+                        int n2 = r2.ToSampleProvider().Read(b2, 0, b2.Length);
+                        seqOk = n2 > 0 && r2.TotalTime.TotalSeconds > 20;
+                        Log($"[PASS] 7. Poison-cache guard + sequential playlist decode OK: '{tNext.Title}' ({r2.TotalTime:m\\:ss}, engine={nextRes.SourceEngine})");
+                    }
+                    else
+                    {
+                        Log($"[FAIL] 7. Sequential playlist track resolve failed for '{tNext.Title}'");
+                        seqOk = false;
+                    }
+                }
+                if (!seqOk) allOk = false;
             }
         }
         catch (Exception ex)

@@ -290,14 +290,19 @@ public sealed class AudioResolverService
         }
 
         string savedPath = GetDownloadFilePath(track, downloadFolder);
-        if (File.Exists(savedPath) && new FileInfo(savedPath).Length > 30 * 1024)
+        if (File.Exists(savedPath) && IsValidMediaFoundationAudioFile(savedPath))
             return new ResolvedAudio(new Uri(savedPath), "Saved", track.YouTubeVideoId ?? "", true);
 
         string localPath = GetSafeCachePath(track.Id);
-        if (File.Exists(localPath) && new FileInfo(localPath).Length > 30 * 1024)
+        if (File.Exists(localPath))
         {
-            try { File.SetLastWriteTimeUtc(localPath, DateTime.UtcNow); } catch { }
-            return new ResolvedAudio(new Uri(localPath), "Cached", track.YouTubeVideoId ?? "", true);
+            if (IsValidMediaFoundationAudioFile(localPath))
+            {
+                try { File.SetLastWriteTimeUtc(localPath, DateTime.UtcNow); } catch { }
+                return new ResolvedAudio(new Uri(localPath), "Cached", track.YouTubeVideoId ?? "", true);
+            }
+            // Self-heal poisoned cache file (e.g. WebM/HTML previously saved with .m4a extension)
+            try { File.Delete(localPath); } catch { }
         }
 
         string key = $"{track.Id}:{(forceLocalFile ? "L" : "S")}";
@@ -308,6 +313,64 @@ public sealed class AudioResolverService
         _inFlightResolve[key] = task;
         try { return await task; }
         finally { _inFlightResolve.TryRemove(key, out _); }
+    }
+
+    public void InvalidateTrackCache(string trackId, bool deleteDiskCache = false)
+    {
+        if (string.IsNullOrWhiteSpace(trackId)) return;
+        _urlMemo.TryRemove(trackId, out _);
+        if (deleteDiskCache)
+        {
+            try
+            {
+                string p = GetSafeCachePath(trackId);
+                if (File.Exists(p)) File.Delete(p);
+            }
+            catch { }
+        }
+    }
+
+    public static bool IsValidMediaFoundationAudioFile(string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length < 20 * 1024) return false;
+            Span<byte> hdr = stackalloc byte[16];
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int n = fs.Read(hdr);
+            return n >= 12 && IsValidMediaFoundationHeader(hdr[..n]);
+        }
+        catch { return false; }
+    }
+
+    private static bool IsValidMediaFoundationHeader(ReadOnlySpan<byte> hdr)
+    {
+        if (hdr.Length < 8) return false;
+        // Reject WebM/EBML (1A 45 DF A3), OGG ("OggS"), HTML ('<'), HLS ("#EXT")
+        if (hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3) return false;
+        if (hdr[0] == (byte)'O' && hdr[1] == (byte)'g' && hdr[2] == (byte)'g' && hdr[3] == (byte)'S') return false;
+        if (hdr[0] == (byte)'<' || (hdr[0] == (byte)'#' && hdr[1] == (byte)'E')) return false;
+
+        // MP4 / M4A container: bytes 4..7 == "ftyp" (or "moov"/"mdat"/"free"/"wide")
+        if (hdr[4] == (byte)'f' && hdr[5] == (byte)'t' && hdr[6] == (byte)'y' && hdr[7] == (byte)'p') return true;
+        if (hdr[4] == (byte)'m' && hdr[5] == (byte)'o' && hdr[6] == (byte)'o' && hdr[7] == (byte)'v') return true;
+        // MP3 ("ID3" or MPEG frame sync) / AAC ADTS
+        if (hdr[0] == (byte)'I' && hdr[1] == (byte)'D' && hdr[2] == (byte)'3') return true;
+        if (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0) return true;
+        // RIFF/WAV or ASF/WMA
+        if (hdr[0] == (byte)'R' && hdr[1] == (byte)'I' && hdr[2] == (byte)'F' && hdr[3] == (byte)'F') return true;
+        return false;
+    }
+
+    private static bool IsDirectHttpMediaUrl(Uri uri)
+    {
+        string s = uri.AbsoluteUri;
+        if (s.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("/manifest/hls", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("/manifest/dash", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return uri.Scheme is "http" or "https";
     }
 
     public void WarmTrackStreamUrlInBackground(TrackItem track)
@@ -446,21 +509,29 @@ public sealed class AudioResolverService
             if (!string.IsNullOrWhiteSpace(videoId))
             {
                 var candidate = await TryResolveViaYoutubeExplodeAsync(videoId, ct);
-                if (candidate != null)
+                if (candidate != null && await ProbeStreamFastAsync(candidate, ct))
                 {
                     verifiedUri = candidate;
                     engine = "Stream";
                 }
             }
 
+            if (verifiedUri == null && !string.IsNullOrWhiteSpace(videoId))
+            {
+                var candidate = await TryResolveViaYtDlpAsync($"https://www.youtube.com/watch?v={videoId}", ct);
+                if (candidate != null && await ProbeStreamFastAsync(candidate, ct))
+                {
+                    verifiedUri = candidate;
+                    engine = "yt-dlp";
+                }
+            }
+
+            // If cached videoId failed (e.g. removed/region-locked), retry fresh search via yt-dlp
             if (verifiedUri == null)
             {
-                string ytDlpTarget = !string.IsNullOrWhiteSpace(videoId)
-                    ? $"https://www.youtube.com/watch?v={videoId}"
-                    : $"ytsearch1:{track.Artist} - {track.Title} official audio";
-
-                var candidate = await TryResolveViaYtDlpAsync(ytDlpTarget, ct);
-                if (candidate != null)
+                string searchTarget = $"ytsearch1:{CleanSearchTerm(track.Artist)} - {CleanSearchTerm(track.Title)} official audio";
+                var candidate = await TryResolveViaYtDlpAsync(searchTarget, ct);
+                if (candidate != null && await ProbeStreamFastAsync(candidate, ct))
                 {
                     verifiedUri = candidate;
                     engine = "yt-dlp";
@@ -480,12 +551,32 @@ public sealed class AudioResolverService
         }
 
         bool ok = await DownloadToCacheParallelAsync(verifiedUri, localPath, ct);
+        if (!ok)
+        {
+            // Evict potentially expired/403 memoized URL and try one fresh yt-dlp resolve
+            _urlMemo.TryRemove(track.Id, out _);
+            string retryTarget = !string.IsNullOrWhiteSpace(videoId)
+                ? $"https://www.youtube.com/watch?v={videoId}"
+                : $"ytsearch1:{CleanSearchTerm(track.Artist)} - {CleanSearchTerm(track.Title)} official audio";
+            var fresh = await TryResolveViaYtDlpAsync(retryTarget, ct);
+            if (fresh != null && await ProbeStreamFastAsync(fresh, ct))
+            {
+                ok = await DownloadToCacheParallelAsync(fresh, localPath, ct);
+                if (ok) _urlMemo[track.Id] = (fresh, DateTimeOffset.UtcNow.AddMinutes(20), "yt-dlp", videoId);
+            }
+        }
         if (ok)
         {
             PruneCache();
             return new ResolvedAudio(new Uri(localPath), "Cached", videoId, IsLocalFile: true);
         }
         return null;
+    }
+
+    private static string CleanSearchTerm(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        return text.Replace('\u00A0', ' ').Replace('\u200B', ' ').Trim();
     }
 
     private void StartBackgroundCacheDownload(string trackId, Uri uri, string localPath)
@@ -495,7 +586,7 @@ public sealed class AudioResolverService
         {
             try
             {
-                if (File.Exists(localPath) && new FileInfo(localPath).Length > 30 * 1024) return;
+                if (File.Exists(localPath) && IsValidMediaFoundationAudioFile(localPath)) return;
                 bool ok = await DownloadToCacheParallelAsync(uri, localPath, CancellationToken.None);
                 if (ok) PruneCache();
             }
@@ -506,12 +597,28 @@ public sealed class AudioResolverService
 
     private async Task<bool> ProbeStreamFastAsync(Uri uri, CancellationToken ct)
     {
+        if (!IsDirectHttpMediaUrl(uri)) return false;
         try
         {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
             using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            req.Headers.Range = new RangeHeaderValue(0, 1);
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            return resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.PartialContent;
+            req.Headers.Range = new RangeHeaderValue(0, 15);
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, timeoutCts.Token);
+            if (resp.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.PartialContent))
+                return false;
+
+            string? mime = resp.Content.Headers.ContentType?.MediaType;
+            if (!string.IsNullOrWhiteSpace(mime) &&
+                (mime.Contains("webm", StringComparison.OrdinalIgnoreCase) ||
+                 mime.Contains("ogg", StringComparison.OrdinalIgnoreCase) ||
+                 mime.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) ||
+                 mime.Contains("html", StringComparison.OrdinalIgnoreCase) ||
+                 mime.Contains("text/", StringComparison.OrdinalIgnoreCase)))
+                return false;
+
+            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token);
+            return IsValidMediaFoundationHeader(bytes);
         }
         catch { return false; }
     }
@@ -567,8 +674,7 @@ public sealed class AudioResolverService
                 await src.CopyToAsync(dst, ct);
             }
 
-            var info = new FileInfo(partPath);
-            if (!info.Exists || info.Length < 20 * 1024)
+            if (!IsValidMediaFoundationAudioFile(partPath))
             {
                 try { File.Delete(partPath); } catch { }
                 return false;
@@ -606,7 +712,7 @@ public sealed class AudioResolverService
     {
         try
         {
-            string query = $"{track.Artist} - {track.Title} official audio";
+            string query = $"{CleanSearchTerm(track.Artist)} - {CleanSearchTerm(track.Title)} official audio";
             double targetSec = track.DurationMs / 1000.0;
             bool wantRemix = track.Title.Contains("remix", StringComparison.OrdinalIgnoreCase);
             bool wantLive = track.Title.Contains("live", StringComparison.OrdinalIgnoreCase);
@@ -738,7 +844,8 @@ public sealed class AudioResolverService
             var psi = new ProcessStartInfo
             {
                 FileName = exe,
-                Arguments = $"--no-playlist --no-warnings -f \"bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio\" -g \"{EscapeArg(target)}\"",
+                // Strictly pick direct HTTP MP4/M4A/AAC streams (never WebM/Opus or HLS .m3u8 which fail MediaFoundation 0xC00D36C4)
+                Arguments = $"--no-playlist --no-warnings -f \"bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[acodec^=mp4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4][protocol^=http][protocol!*=m3u8]/bestaudio[ext=mp4]\" -g \"{EscapeArg(target)}\"",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,

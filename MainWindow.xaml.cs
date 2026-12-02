@@ -64,6 +64,7 @@ public partial class MainWindow : Window
     private bool _suppressPlaylistSelection;
     private bool _isClosingReal;
     private bool _isTrackLoading;
+    private int _consecutivePlayErrors;
     private bool _showRemainingTime = true;
     private double _preMuteVolume = 0.8;
     private string _activePlaylistId = "FORYOU";
@@ -1089,6 +1090,7 @@ public partial class MainWindow : Window
 
         if (newQueue != null && newQueue.Count > 0)
         {
+            _consecutivePlayErrors = 0;
             _playQueue = new List<TrackItem>(newQueue);
             _queueIndex = _playQueue.FindIndex(t => t.Id == track.Id);
             if (_queueIndex < 0) _queueIndex = 0;
@@ -1123,8 +1125,18 @@ public partial class MainWindow : Window
             _isTrackLoading = false;
             SetLoadingOverlay(false);
             AudioEngineBadge.Text = "ERROR";
-            SetStatus($"Failed to resolve '{track.Title}'");
             UpdatePlayPauseGlyph(false);
+            _consecutivePlayErrors++;
+            if (_consecutivePlayErrors < 4 && _playQueue.Count > 1)
+            {
+                SetStatus($"Couldn't resolve '{track.Title}' — skipping...");
+                await Task.Delay(500, ct);
+                if (!ct.IsCancellationRequested) await PlayNextTrackAsync();
+            }
+            else
+            {
+                SetStatus($"Failed to resolve '{track.Title}'");
+            }
             return;
         }
 
@@ -1135,9 +1147,11 @@ public partial class MainWindow : Window
         bool ok = await Task.Run(() => _player.OpenAndPlay(resolved.StreamUri, null, ct, fallbackDur), ct);
         if (ct.IsCancellationRequested) return;
 
-        if (!ok && !resolved.IsLocalFile)
+        if (!ok)
         {
-            SetStatus("Buffering local copy...");
+            // Evict any bad memoized URL or corrupted cache file before retrying with a fresh verified MP4 download
+            _resolver.InvalidateTrackCache(track.Id, deleteDiskCache: resolved.IsLocalFile);
+            SetStatus("Retrying with verified audio...");
             var localResolved = await _resolver.ResolveAudioAsync(track, ct, forceLocalFile: true, downloadFolder: _settings.DownloadDirectory);
             if (ct.IsCancellationRequested) return;
             if (localResolved != null)
@@ -1153,13 +1167,24 @@ public partial class MainWindow : Window
 
         if (!ok)
         {
+            _resolver.InvalidateTrackCache(track.Id, deleteDiskCache: true);
             AudioEngineBadge.Text = "ERROR";
-            SetStatus("Playback failed — skipping...");
             UpdatePlayPauseGlyph(false);
-            await Task.Delay(600, ct);
-            await PlayNextTrackAsync();
+            _consecutivePlayErrors++;
+            if (_consecutivePlayErrors < 4 && _playQueue.Count > 1)
+            {
+                SetStatus($"Playback failed for '{track.Title}' — skipping...");
+                await Task.Delay(500, ct);
+                if (!ct.IsCancellationRequested) await PlayNextTrackAsync();
+            }
+            else
+            {
+                SetStatus($"Playback failed for '{track.Title}'");
+            }
             return;
         }
+
+        _consecutivePlayErrors = 0;
 
         AudioEngineBadge.Text = resolved.SourceEngine switch
         {
@@ -1499,6 +1524,7 @@ public partial class MainWindow : Window
             // Try seamless local-cache recovery at current position once
             try
             {
+                _resolver.InvalidateTrackCache(track.Id, deleteDiskCache: false);
                 SetStatus("Stream hiccup — recovering from cache...");
                 var local = await _resolver.ResolveAudioAsync(track, CancellationToken.None, forceLocalFile: true, downloadFolder: _settings.DownloadDirectory);
                 if (local != null && _currentTrack?.Id == track.Id)
