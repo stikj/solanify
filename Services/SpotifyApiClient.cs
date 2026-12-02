@@ -535,6 +535,17 @@ public sealed class SpotifyApiClient
 
             var results = await Task.WhenAll(tasks);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (baseIndex == 0)
+            {
+                var artistTop = await TryFetchMatchedArtistTopTracksAsync(query, ct);
+                foreach (var tr in artistTop)
+                {
+                    if (seen.Add($"{tr.Title}|{tr.Artist}"))
+                        list.Add(tr);
+                }
+            }
+
             foreach (var (pageTracks, pageNext) in results)
             {
                 foreach (var tr in pageTracks)
@@ -550,6 +561,134 @@ public sealed class SpotifyApiClient
             AppLogger.Log("SpotifyApi.PublicCatalogTracks", ex);
         }
         return (list, hasMore);
+    }
+
+    private async Task<List<TrackItem>> TryFetchMatchedArtistTopTracksAsync(string query, CancellationToken ct)
+    {
+        var list = new List<TrackItem>();
+        try
+        {
+            string qNorm = NormalizeSearchKey(query);
+            if (qNorm.Length < 2) return list;
+
+            string aUrl = $"https://api.deezer.com/search/artist?q={Uri.EscapeDataString(query)}&limit=3";
+            using var resp = await _http.GetAsync(aUrl, ct);
+            if (!resp.IsSuccessStatusCode) return list;
+
+            using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return list;
+
+            long matchedArtistId = 0;
+            foreach (var item in data.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string name = item.TryGetProperty("name", out var nP) && nP.ValueKind == JsonValueKind.String ? (nP.GetString() ?? "") : "";
+                long id = item.TryGetProperty("id", out var idP) && idP.ValueKind == JsonValueKind.Number ? idP.GetInt64() : 0;
+                if (id <= 0 || string.IsNullOrWhiteSpace(name)) continue;
+
+                string aNorm = NormalizeSearchKey(name);
+                if (aNorm == qNorm || aNorm.StartsWith(qNorm, StringComparison.Ordinal))
+                {
+                    matchedArtistId = id;
+                    break;
+                }
+            }
+            if (matchedArtistId <= 0) return list;
+
+            string topUrl = $"https://api.deezer.com/artist/{matchedArtistId}/top?limit=25";
+            using var topResp = await _http.GetAsync(topUrl, ct);
+            if (!topResp.IsSuccessStatusCode) return list;
+
+            using var topStream = await topResp.Content.ReadAsStreamAsync(ct);
+            using var topDoc = await JsonDocument.ParseAsync(topStream, cancellationToken: ct);
+            if (topDoc.RootElement.TryGetProperty("data", out var topData) && topData.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var trEl in topData.EnumerateArray())
+                {
+                    if (trEl.ValueKind != JsonValueKind.Object) continue;
+                    var tr = ParseDeezerTrack(trEl);
+                    if (tr != null) list.Add(tr);
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    private static string NormalizeSearchKey(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s.ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c) || c == ' ') sb.Append(c);
+        }
+        return Regex.Replace(sb.ToString().Trim(), @"\s+", " ");
+    }
+
+    private static List<TrackItem> RankTracksForQuery(List<TrackItem> tracks, string query)
+    {
+        string q = NormalizeSearchKey(query);
+        if (string.IsNullOrWhiteSpace(q) || tracks.Count <= 1) return tracks;
+        string[] qWords = q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        int ScoreTrack(TrackItem t)
+        {
+            string title = NormalizeSearchKey(t.Title);
+            string artist = NormalizeSearchKey(t.Artist);
+            string primaryArtist = NormalizeSearchKey(t.Artist.Split(',')[0]);
+
+            int score = 0;
+            if (primaryArtist == q || artist == q) score += 120;
+            else if (primaryArtist.StartsWith(q, StringComparison.Ordinal) || artist.StartsWith(q, StringComparison.Ordinal)) score += 90;
+            else if (artist.Contains(q, StringComparison.Ordinal)) score += 65;
+
+            if (title == q) score += 130;
+            else if (title.StartsWith(q, StringComparison.Ordinal)) score += 85;
+            else if (title.Contains(q, StringComparison.Ordinal)) score += 55;
+
+            if (score == 0 && qWords.Length > 1)
+            {
+                string combined = $"{artist} {title}";
+                int hits = qWords.Count(w => combined.Contains(w, StringComparison.Ordinal));
+                if (hits == qWords.Length) score += 50;
+                else score += hits * 12;
+            }
+            return score;
+        }
+
+        return tracks
+            .Select((t, idx) => (Track: t, Score: ScoreTrack(t), Index: idx))
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Index)
+            .Select(x => x.Track)
+            .ToList();
+    }
+
+    private static List<PlaylistItem> RankPlaylistsForQuery(List<PlaylistItem> playlists, string query)
+    {
+        string q = NormalizeSearchKey(query);
+        if (string.IsNullOrWhiteSpace(q) || playlists.Count <= 1) return playlists;
+
+        int ScorePlaylist(PlaylistItem p)
+        {
+            string name = NormalizeSearchKey(p.Name);
+            int score = 0;
+            if (name == q) score += 100;
+            else if (name.StartsWith(q, StringComparison.Ordinal)) score += 75;
+            else if (name.Contains(q, StringComparison.Ordinal)) score += 50;
+            if (p.TrackCount >= 10) score += 10;
+            return score;
+        }
+
+        return playlists
+            .Select((p, idx) => (Pl: p, Score: ScorePlaylist(p), Index: idx))
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Index)
+            .Select(x => x.Pl)
+            .ToList();
     }
 
     public async Task<(List<PlaylistItem> Playlists, bool HasMore)> SearchPublicCatalogPlaylistsAsync(
@@ -790,6 +929,11 @@ public sealed class SpotifyApiClient
             else if (!string.IsNullOrEmpty(sourceLabel) && (needPublicTracks || needPublicPlaylists) && (ptTask.Result.Item1.Count > 0 || ppTask.Result.Item1.Count > 0))
                 sourceLabel = "Spotify + Catalog";
         }
+
+        if (trackOffset == 0 && tracks.Count > 1)
+            tracks = RankTracksForQuery(tracks, query);
+        if (playlistOffset == 0 && playlists.Count > 1)
+            playlists = RankPlaylistsForQuery(playlists, query);
 
         return new SearchPageResult
         {

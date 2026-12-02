@@ -183,6 +183,51 @@ public partial class App : Application
                     }
                 }
                 if (!seqOk) allOk = false;
+
+                // 8. Artist ranking + Indie/Topic track ('Clear Skies') + False-match rejection ('still damp')
+                bool rankOk = search1.Tracks.Count > 0 &&
+                              search1.Tracks[0].Artist.Contains("Weeknd", StringComparison.OrdinalIgnoreCase);
+
+                var clearSkies = new TrackItem
+                {
+                    Id = "verify_clear_skies",
+                    Title = "Clear Skies",
+                    Artist = "Aqua Scholar",
+                    DurationMs = 122000
+                };
+                resolver.InvalidateTrackCache(clearSkies.Id, deleteDiskCache: true);
+                var clearRes = await resolver.ResolveAudioAsync(clearSkies, forceLocalFile: true);
+                bool clearOk = false;
+                string clearDur = "0:00";
+                if (clearRes != null && clearRes.StreamUri.IsFile && File.Exists(clearRes.StreamUri.LocalPath))
+                {
+                    using var cr = new MediaFoundationReader(clearRes.StreamUri.LocalPath);
+                    float[] cb = new float[2048];
+                    int cn = cr.ToSampleProvider().Read(cb, 0, cb.Length);
+                    clearOk = cn > 0 && cr.TotalTime.TotalSeconds > 30;
+                    clearDur = cr.TotalTime.ToString(@"m\:ss");
+                }
+
+                var stillDamp = new TrackItem
+                {
+                    Id = "verify_still_damp",
+                    Title = "still damp",
+                    Artist = "Anders Falkvard, Aqua Scholar",
+                    DurationMs = 135000
+                };
+                resolver.InvalidateTrackCache(stillDamp.Id, deleteDiskCache: true);
+                var dampRes = await resolver.ResolveAudioAsync(stillDamp, forceLocalFile: false);
+                bool dampSafe = dampRes == null || dampRes.VideoId != "aGiUeUuRsf0";
+
+                if (rankOk && clearOk && dampSafe)
+                {
+                    Log($"[PASS] 8. Search ranking #1='{search1.Tracks[0].Title}' ({search1.Tracks[0].Artist}) + Topic track 'Clear Skies' decoded ({clearDur}, vid={clearRes?.VideoId}) + False-match guard OK (still damp={(dampRes == null ? "cleanly skipped" : dampRes.SourceEngine)})");
+                }
+                else
+                {
+                    Log($"[FAIL] 8. Rank/Indie check failed (rankOk={rankOk}, clearOk={clearOk}, vid={clearRes?.VideoId ?? "null"}, engine={clearRes?.SourceEngine ?? "null"}, dampSafe={dampSafe})");
+                    allOk = false;
+                }
             }
         }
         catch (Exception ex)

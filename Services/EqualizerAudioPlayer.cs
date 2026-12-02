@@ -198,6 +198,13 @@ public sealed class EqualizerAudioPlayer : IDisposable
             }
 
             var sampleProvider = reader.ToSampleProvider();
+            float[] probe = new float[128];
+            int probed = sampleProvider.Read(probe, 0, probe.Length);
+            if (probed <= 0)
+            {
+                try { reader.Dispose(); } catch { }
+                return false;
+            }
             var dsp = new EqSpeedSampleProvider(reader, sampleProvider, BandFreqs, BandQs, _readerIoLock, OnGaplessDeckPromoted)
             {
                 Volume = _volume,

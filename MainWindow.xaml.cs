@@ -113,7 +113,7 @@ public partial class MainWindow : Window
         _player.PlaybackEnded += (_, _) => Dispatcher.Invoke(() =>
         {
             if (!_isTrackLoading)
-                _ = PlayNextTrackAsync();
+                _ = PlayNextTrackAsync(isAutoAdvance: true);
         });
         _player.PlaybackFailed += (_, err) => Dispatcher.Invoke(() =>
         {
@@ -1067,7 +1067,7 @@ public partial class MainWindow : Window
 
     // ==================== OPTIMIZED STREAM-FIRST PLAYBACK ENGINE ====================
 
-    private async Task PlayTrackAsync(TrackItem track, List<TrackItem>? newQueue = null)
+    private async Task PlayTrackAsync(TrackItem track, List<TrackItem>? newQueue = null, bool isAutoAdvance = false)
     {
         RecordCurrentTrackStats();
 
@@ -1106,8 +1106,6 @@ public partial class MainWindow : Window
         UpdateNowPlayingUi(track);
         UpdatePlayPauseGlyph(false);
         UpdateVinylAnimation();
-        SeekSlider.Value = 0;
-        SingleSeekSlider.Value = 0;
         ElapsedTimeText.Text = "0:00";
         SingleElapsedText.Text = "0:00";
         TotalTimeText.Text = track.DurationText;
@@ -1124,18 +1122,18 @@ public partial class MainWindow : Window
         {
             _isTrackLoading = false;
             SetLoadingOverlay(false);
-            AudioEngineBadge.Text = "ERROR";
+            AudioEngineBadge.Text = "UNAVAILABLE";
             UpdatePlayPauseGlyph(false);
             _consecutivePlayErrors++;
-            if (_consecutivePlayErrors < 4 && _playQueue.Count > 1)
+            if (isAutoAdvance && _consecutivePlayErrors < 4 && _playQueue.Count > 1)
             {
-                SetStatus($"Couldn't resolve '{track.Title}' — skipping...");
+                SetStatus($"Unavailable on YouTube/SoundCloud: '{track.Title}' — skipping...");
                 await Task.Delay(500, ct);
-                if (!ct.IsCancellationRequested) await PlayNextTrackAsync();
+                if (!ct.IsCancellationRequested) await PlayNextTrackAsync(isAutoAdvance: true);
             }
             else
             {
-                SetStatus($"Failed to resolve '{track.Title}'");
+                SetStatus($"Unavailable on YouTube/SoundCloud: '{track.Title}'");
             }
             return;
         }
@@ -1171,15 +1169,15 @@ public partial class MainWindow : Window
             AudioEngineBadge.Text = "ERROR";
             UpdatePlayPauseGlyph(false);
             _consecutivePlayErrors++;
-            if (_consecutivePlayErrors < 4 && _playQueue.Count > 1)
+            if (isAutoAdvance && _consecutivePlayErrors < 4 && _playQueue.Count > 1)
             {
                 SetStatus($"Playback failed for '{track.Title}' — skipping...");
                 await Task.Delay(500, ct);
-                if (!ct.IsCancellationRequested) await PlayNextTrackAsync();
+                if (!ct.IsCancellationRequested) await PlayNextTrackAsync(isAutoAdvance: true);
             }
             else
             {
-                SetStatus($"Playback failed for '{track.Title}'");
+                SetStatus($"Unavailable on YouTube/SoundCloud: '{track.Title}'");
             }
             return;
         }
@@ -1389,13 +1387,13 @@ public partial class MainWindow : Window
         catch { }
     }
 
-    private async Task PlayNextTrackAsync()
+    private async Task PlayNextTrackAsync(bool isAutoAdvance = false)
     {
         if (_playQueue.Count == 0) return;
 
         if (_settings.RepeatMode == 2 && _currentTrack != null)
         {
-            await PlayTrackAsync(_currentTrack);
+            await PlayTrackAsync(_currentTrack, isAutoAdvance: isAutoAdvance);
             return;
         }
 
@@ -1425,7 +1423,7 @@ public partial class MainWindow : Window
                         int startIdx = _playQueue.Count;
                         _playQueue.AddRange(fresh);
                         _queueIndex = startIdx;
-                        await PlayTrackAsync(_playQueue[startIdx]);
+                        await PlayTrackAsync(_playQueue[startIdx], isAutoAdvance: isAutoAdvance);
                         return;
                     }
                     UpdatePlayPauseGlyph(false);
@@ -1442,7 +1440,7 @@ public partial class MainWindow : Window
         }
 
         _queueIndex = nextIdx;
-        await PlayTrackAsync(_playQueue[_queueIndex]);
+        await PlayTrackAsync(_playQueue[_queueIndex], isAutoAdvance: isAutoAdvance);
     }
 
     private async Task PlayPreviousTrackAsync()
@@ -1517,7 +1515,7 @@ public partial class MainWindow : Window
             // If we were already near the end, skip cleanly to the next track
             if (dur.TotalSeconds > 5 && (pos.TotalSeconds >= dur.TotalSeconds - 10 || pos.TotalSeconds / dur.TotalSeconds >= 0.88))
             {
-                await PlayNextTrackAsync();
+                await PlayNextTrackAsync(isAutoAdvance: true);
                 return;
             }
 
@@ -1544,10 +1542,19 @@ public partial class MainWindow : Window
             catch { }
         }
 
-        // If recovery failed, auto-skip cleanly so playlists never stall
-        SetStatus("Stream error — skipping to next...");
-        await Task.Delay(500);
-        await PlayNextTrackAsync();
+        // If recovery failed, auto-skip cleanly (capped so broken queues never infinite-loop)
+        _consecutivePlayErrors++;
+        if (_consecutivePlayErrors < 4 && _playQueue.Count > 1)
+        {
+            SetStatus("Stream error — skipping to next...");
+            await Task.Delay(500);
+            await PlayNextTrackAsync(isAutoAdvance: true);
+        }
+        else
+        {
+            UpdatePlayPauseGlyph(false);
+            SetStatus("Playback stopped (stream error)");
+        }
     }
 
     private void WaveformSeek_ScrubPreview(object? sender, double pct)
@@ -2120,6 +2127,16 @@ public partial class MainWindow : Window
         else
         {
             _activePlaylistId = "SEARCH";
+            _searchQuery = displayTitle;
+            _searchTab = "Songs";
+            _activeSearchPlaylist = null;
+            _searchTracks = tracks;
+            _searchPlaylists.Clear();
+            _searchTrackOffset = tracks.Count;
+            _searchPlaylistOffset = 0;
+            _searchHasMoreTracks = false;
+            _searchHasMorePlaylists = false;
+            _searchSourceLabel = "Spotify";
             PlaylistListBox.SelectedItem = null;
             SwitchPanel(TracksPanel, "search");
             ShowTracksInUi(displayTitle, $"{tracks.Count} tracks imported", tracks);
@@ -2343,8 +2360,41 @@ public partial class MainWindow : Window
         SearchSuggestPopup.IsOpen = _searchSuggestions.Count > 0 && SearchBox.IsKeyboardFocused;
     }
 
+    private void SearchBox_Pasting(object sender, DataObjectPastingEventArgs e)
+    {
+        if (!e.DataObject.GetDataPresent(DataFormats.UnicodeText) && !e.DataObject.GetDataPresent(DataFormats.Text))
+            return;
+
+        string? raw = (e.DataObject.GetData(DataFormats.UnicodeText) ?? e.DataObject.GetData(DataFormats.Text)) as string;
+        if (string.IsNullOrEmpty(raw)) return;
+
+        string clean = raw.Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ').Trim();
+        e.CancelCommand();
+        SearchSuggestPopup.IsOpen = false;
+        SearchBox.SelectedText = clean;
+        SearchBox.CaretIndex = SearchBox.SelectionStart + SearchBox.SelectionLength;
+        SearchBox.SelectionLength = 0;
+    }
+
+    private void SearchMenuPaste_Click(object sender, RoutedEventArgs e)
+    {
+        SearchBox.Focus();
+        SearchBox.Paste();
+    }
+
+    private void SearchMenuCopy_Click(object sender, RoutedEventArgs e) => SearchBox.Copy();
+    private void SearchMenuCut_Click(object sender, RoutedEventArgs e) => SearchBox.Cut();
+    private void SearchMenuSelectAll_Click(object sender, RoutedEventArgs e) { SearchBox.Focus(); SearchBox.SelectAll(); }
+    private void SearchMenuClear_Click(object sender, RoutedEventArgs e) { SearchBox.Clear(); SearchSuggestPopup.IsOpen = false; SearchBox.Focus(); }
+
     private async void SearchBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            SearchSuggestPopup.IsOpen = false;
+            return;
+        }
+
         if (!SearchSuggestPopup.IsOpen) return;
 
         if (e.Key == Key.Down)
@@ -2428,6 +2478,43 @@ public partial class MainWindow : Window
             PlaylistListBox.SelectedItem = null;
             SwitchPanel(TracksPanel, "search");
             await ImportPublicUrlAsync(q, intoLiked: false);
+            return;
+        }
+
+        if (q.Contains("youtube.com/watch", StringComparison.OrdinalIgnoreCase) ||
+            q.Contains("youtu.be/", StringComparison.OrdinalIgnoreCase) ||
+            q.Contains("music.youtube.com/", StringComparison.OrdinalIgnoreCase))
+        {
+            _searchCts?.Cancel();
+            _searchCts = new CancellationTokenSource();
+            var ytCt = _searchCts.Token;
+
+            _activePlaylistId = "SEARCH";
+            _searchQuery = q;
+            _searchTab = "Songs";
+            _activeSearchPlaylist = null;
+            _searchTracks = new List<TrackItem>();
+            _searchPlaylists.Clear();
+            _searchHasMoreTracks = false;
+            _searchHasMorePlaylists = false;
+            _searchSourceLabel = "YouTube";
+            PlaylistListBox.SelectedItem = null;
+            SwitchPanel(TracksPanel, "search");
+            SetStatus("Loading YouTube link...");
+
+            var ytTrack = await _resolver.ResolveYouTubeUrlTrackAsync(q, ytCt);
+            if (ytTrack != null && !ytCt.IsCancellationRequested)
+            {
+                _searchTracks = new List<TrackItem> { ytTrack };
+                MarkTrackFlags(_searchTracks);
+                ShowTracksInUi(ytTrack.Title, "YouTube link", _searchTracks);
+                await PlayTrackAsync(ytTrack, _searchTracks);
+            }
+            else if (!ytCt.IsCancellationRequested)
+            {
+                ShowTracksInUi("YouTube Link", "Could not load video link", new List<TrackItem>());
+                SetStatus("Could not load YouTube link");
+            }
             return;
         }
 
