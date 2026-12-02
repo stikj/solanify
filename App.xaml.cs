@@ -1,0 +1,147 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using NAudio.Wave;
+using SpotLite.Services;
+
+namespace SpotLite;
+
+public partial class App : Application
+{
+    private static Mutex? _singleInstanceMutex;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            AppLogger.Log("UnhandledException", args.ExceptionObject as Exception);
+        DispatcherUnhandledException += (_, args) =>
+        {
+            AppLogger.Log("DispatcherUnhandledException", args.Exception);
+            args.Handled = true;
+        };
+
+        base.OnStartup(e);
+
+        if (e.Args.Any(a => string.Equals(a, "--verify", StringComparison.OrdinalIgnoreCase)))
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            int code = await RunSelfVerifyAsync();
+            Shutdown(code);
+            return;
+        }
+
+        _singleInstanceMutex = new Mutex(true, "Solanify_SingleInstance_Mutex", out bool createdNew);
+        if (!createdNew)
+        {
+            Shutdown(0);
+            return;
+        }
+
+        var main = new MainWindow();
+        MainWindow = main;
+        main.Show();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        try
+        {
+            _singleInstanceMutex?.ReleaseMutex();
+            _singleInstanceMutex?.Dispose();
+        }
+        catch { }
+        base.OnExit(e);
+    }
+
+    private static async Task<int> RunSelfVerifyAsync()
+    {
+        var sb = new StringBuilder();
+        bool allOk = true;
+
+        void Log(string msg)
+        {
+            sb.AppendLine(msg);
+            Console.WriteLine(msg);
+        }
+
+        try
+        {
+            // 1. SQLite Library DB check
+            var db = new LibraryCacheDb();
+            var dummy = new TrackItem { Id = "verify_test", Title = "Verify Song", Artist = "Verify Artist" };
+            db.RecordPlay(dummy, 15);
+            var stats = db.GetStatsSummary();
+            Log($"[PASS] 1. SQLite LibraryCacheDb OK (TotalPlays={stats.TotalPlays})");
+
+            // 2. Spotify public URL import check
+            var auth = new SpotifyAuthService();
+            var spotify = new SpotifyApiClient(auth);
+            var (plTitle, tracks) = await spotify.ImportSpotifyUrlAsync("https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b");
+            if (tracks.Count == 0 || string.IsNullOrWhiteSpace(tracks[0].Title))
+            {
+                Log("[FAIL] 2. Spotify URL import returned 0 tracks");
+                allOk = false;
+            }
+            else
+            {
+                var tr = tracks[0];
+                Log($"[PASS] 2. Spotify URL import OK: '{tr.Title}' by '{tr.Artist}' ({tr.DurationText})");
+
+                // 3. Hybrid AudioResolver check (stream-first + 4-chunk local cache -> .m4a)
+                var resolver = new AudioResolverService(db);
+                var streamRes = await resolver.ResolveAudioAsync(tr, forceLocalFile: false);
+                var resolved = await resolver.ResolveAudioAsync(tr, forceLocalFile: true);
+                if (streamRes == null || resolved == null || !resolved.StreamUri.IsFile || !File.Exists(resolved.StreamUri.LocalPath))
+                {
+                    Log("[FAIL] 3. AudioResolverService returned null or missing local file");
+                    allOk = false;
+                }
+                else
+                {
+                    long lenKb = new FileInfo(resolved.StreamUri.LocalPath).Length / 1024;
+                    Log($"[PASS] 3. AudioResolver OK (stream={streamRes.SourceEngine}, cached={resolved.SourceEngine}: {lenKb} KB)");
+
+                    // 4. NAudio MediaFoundationReader decode check
+                    using var reader = new MediaFoundationReader(resolved.StreamUri.LocalPath);
+                    var sp = reader.ToSampleProvider();
+                    float[] buf = new float[4096];
+                    int read = sp.Read(buf, 0, buf.Length);
+                    if (reader.TotalTime.TotalSeconds > 30 && read > 0)
+                    {
+                        Log($"[PASS] 4. NAudio MediaFoundationReader decoded {read} samples, Duration={reader.TotalTime:m\\:ss}");
+                    }
+                    else
+                    {
+                        Log($"[FAIL] 4. NAudio decode failed (Duration={reader.TotalTime}, Read={read})");
+                        allOk = false;
+                    }
+                }
+
+                // 5. Randomized For You + Theme Gradient check
+                var forYou = await resolver.GenerateForYouTracksAsync(db.GetRecentSeedTracks(5), 6);
+                var parsedPink = ThemeColorHelper.ParseHex("#FF5FA2", ThemeColorHelper.DefaultPink);
+                var grad = ThemeColorHelper.BuildAmbientGradient(parsedPink, pinkWhiteMix: true);
+                if (forYou.Count > 0 && grad is System.Windows.Media.LinearGradientBrush lgb && lgb.GradientStops.Count == 3)
+                    Log($"[PASS] 5. ForYou ({forYou.Count} tracks) & Pink+White Gradient OK");
+                else
+                {
+                    Log("[FAIL] 5. ForYou or ThemeColorHelper check failed");
+                    allOk = false;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"[FAIL] Exception during verify: {ex}");
+            allOk = false;
+        }
+
+        string logPath = Path.Combine(AppContext.BaseDirectory, "verify.log");
+        File.WriteAllText(logPath, sb.ToString());
+        return allOk ? 0 : 1;
+    }
+}
